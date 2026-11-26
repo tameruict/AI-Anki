@@ -1,0 +1,44 @@
+{
+  "provider": "antigravity_oauth",
+  "active_provider": "antigravity_oauth",
+  "model": "gemini-4-hydrogen-sonar-high",
+  "active_model": "gemini-4-hydrogen-sonar-high",
+  "active_account_id": "auto_rotate",
+  "antigravity_account_id": "auto",
+  "codex_account_id": "auto",
+  "provider_models": {
+    "antigravity_oauth": "gemini-4-hydrogen-sonar-high",
+    "codex_oauth": "",
+    "custom_base_url": ""
+  },
+  "provider_fetched_models": {
+    "antigravity_oauth": [],
+    "codex_oauth": [],
+    "custom_base_url": []
+  },
+  "default_card_rules": {
+    "include_image": true,
+    "include_example": true,
+    "include_audio": true,
+    "include_example_audio": true,
+    "auto_apply_on_new_deck": true,
+    "chinese_auto_pinyin": true,
+    "chinese_include_hanviet": true
+  },
+  "custom_base_url": "http://localhost:50298/v1",
+  "base_url": "http://localhost:50298/v1",
+  "custom_api_key": "",
+  "api_key": "",
+  "antigravity_client_id": "",
+  "antigravity_client_secret": "",
+  "codex_client_id": "",
+  "codex_base_url": "http://localhost:50298/v1",
+  "ui_language": "en",
+  "temperature": 0.3,
+  "language": "English",
+  "default_language": "English",
+  "default_card_count": 5,
+  "auto_rotate_accounts": true,
+  "request_timeout_sec": 60,
+  "recent_models": []
+}

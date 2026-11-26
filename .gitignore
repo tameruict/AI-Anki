@@ -1,0 +1,23 @@
+# Add-on runtime secrets & user data (NEVER commit)
+anki_ai_supporter/user_files/
+anki_ai_supporter/meta.json
+
+# Build & packaging outputs
+dist/
+*.ankiaddon
+
+# Python caches & virtual environments
+**/__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+
+# IDE & OS artifacts
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+*.log
