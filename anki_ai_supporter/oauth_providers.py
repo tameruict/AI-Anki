@@ -33,26 +33,34 @@ import uuid
 import webbrowser
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from .config_manager import USER_FILES_DIR, ConfigManager
+from .config_manager import ADDON_DIR, USER_FILES_DIR, ConfigManager
 from .i18n import get_provider_display_name, tr
 
 # --- Antigravity / Google Cloud Code OAuth Constants ---
-# Credentials are NEVER hardcoded in source. Provide via env vars or user_files/config.json.
+# Public OAuth Client ID may use a public default (overridable via env / user_files/config.json / .env).
+# Client Secret is NEVER hardcoded in source; supply via env var, .env, or user_files/config.json if required.
+DEFAULT_ANTIGRAVITY_CLIENT_ID = "1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com"
+DEFAULT_ANTIGRAVITY_BROKER_URL = "https://anki-ai-oauth-broker.anki-oauth.workers.dev"
 ANTIGRAVITY_CLIENT_ID = os.environ.get("ANKI_AI_ANTIGRAVITY_CLIENT_ID", "").strip()
 ANTIGRAVITY_CLIENT_SECRET = os.environ.get("ANKI_AI_ANTIGRAVITY_CLIENT_SECRET", "").strip()
+ANTIGRAVITY_BROKER_URL = os.environ.get("ANKI_AI_ANTIGRAVITY_BROKER_URL", "").strip()
 GOOGLE_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"
 GOOGLE_REVOKE_URL = "https://oauth2.googleapis.com/revoke"
 GOOGLE_USERINFO_URL = "https://www.googleapis.com/oauth2/v2/userinfo"
 ANTIGRAVITY_SCOPES = (
+    "openid "
     "https://www.googleapis.com/auth/cloud-platform "
     "https://www.googleapis.com/auth/userinfo.email "
     "https://www.googleapis.com/auth/userinfo.profile "
     "https://www.googleapis.com/auth/cclog "
-    "https://www.googleapis.com/auth/experimentsandconfigs"
+    "https://www.googleapis.com/auth/experimentsandconfigs "
+    "https://www.googleapis.com/auth/aicode"
 )
+ANTIGRAVITY_OAUTH_USER_AGENT = "vscode/1.X.X (Antigravity/4.3.0)"
 
 # --- OpenAI Codex OAuth Constants ---
+DEFAULT_CODEX_CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann"
 CODEX_CLIENT_ID = os.environ.get("ANKI_AI_CODEX_CLIENT_ID", "").strip()
 CODEX_AUTH_URL = "https://auth.openai.com/oauth/authorize"
 CODEX_TOKEN_URL = "https://auth.openai.com/oauth/token"
@@ -63,42 +71,98 @@ CODEX_SCOPES = "openid profile email offline_access"
 ADDON_OAUTH_VAULT_FILE = os.path.join(USER_FILES_DIR, "oauth_vault.json")
 
 
-def _resolve_antigravity_oauth_credentials() -> Tuple[str, str]:
-    """Resolve Antigravity OAuth client ID & secret from env or isolated add-on config."""
-    cfg = ConfigManager().load()
-    client_id = (
+def _read_dotenv_vars() -> Dict[str, str]:
+    """Read optional KEY=VALUE pairs from .env files inside user_files, add-on dir, or repo root."""
+    env_map: Dict[str, str] = {}
+    candidates = [
+        os.path.join(USER_FILES_DIR, ".env"),
+        os.path.join(ADDON_DIR, ".env"),
+        os.path.join(os.path.dirname(ADDON_DIR), ".env"),
+    ]
+    for path in candidates:
+        if not os.path.isfile(path):
+            continue
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                for raw_line in f:
+                    line = raw_line.strip()
+                    if not line or line.startswith("#") or "=" not in line:
+                        continue
+                    if line.startswith("export "):
+                        line = line[7:].strip()
+                    key, val = line.split("=", 1)
+                    key = key.strip()
+                    val = val.strip()
+                    if len(val) >= 2 and val[0] == val[-1] and val[0] in ('"', "'"):
+                        val = val[1:-1]
+                    if key and key not in env_map and val:
+                        env_map[key] = val
+        except Exception:
+            continue
+    return env_map
+
+
+def _resolve_antigravity_client_id() -> str:
+    """Resolve Antigravity public OAuth Client ID (env -> config -> .env -> public default)."""
+    cfg = ConfigManager.get_config(force_reload=True)
+    dotenv = _read_dotenv_vars()
+    return (
         os.environ.get("ANKI_AI_ANTIGRAVITY_CLIENT_ID", "").strip()
         or ANTIGRAVITY_CLIENT_ID
         or str(cfg.get("antigravity_client_id") or "").strip()
+        or dotenv.get("ANKI_AI_ANTIGRAVITY_CLIENT_ID", "").strip()
+        or DEFAULT_ANTIGRAVITY_CLIENT_ID
     )
-    client_secret = (
+
+
+def _resolve_antigravity_client_secret() -> str:
+    """Resolve optional Antigravity OAuth Client Secret from env, isolated config, or .env."""
+    cfg = ConfigManager.get_config(force_reload=True)
+    dotenv = _read_dotenv_vars()
+    secret = (
         os.environ.get("ANKI_AI_ANTIGRAVITY_CLIENT_SECRET", "").strip()
         or ANTIGRAVITY_CLIENT_SECRET
         or str(cfg.get("antigravity_client_secret") or "").strip()
+        or dotenv.get("ANKI_AI_ANTIGRAVITY_CLIENT_SECRET", "").strip()
     )
-    if not client_id or not client_secret:
-        raise RuntimeError(
-            "Missing Antigravity OAuth credentials. Set ANKI_AI_ANTIGRAVITY_CLIENT_ID and "
-            "ANKI_AI_ANTIGRAVITY_CLIENT_SECRET environment variables (or configure "
-            "antigravity_client_id / antigravity_client_secret in user_files/config.json)."
-        )
-    return client_id, client_secret
+    # Guard against accidentally pasting an OAuth callback URL into the Client Secret field
+    if secret.lower().startswith(("http://", "https://")) or "code=" in secret:
+        return ""
+    return secret
+
+
+def _resolve_antigravity_broker_url() -> str:
+    """Resolve optional Cloudflare Worker OAuth Broker URL (env -> config -> .env -> default)."""
+    cfg = ConfigManager.get_config(force_reload=True)
+    dotenv = _read_dotenv_vars()
+    raw = (
+        os.environ.get("ANKI_AI_ANTIGRAVITY_BROKER_URL", "").strip()
+        or ANTIGRAVITY_BROKER_URL
+        or str(cfg.get("antigravity_oauth_broker_url") or "").strip()
+        or dotenv.get("ANKI_AI_ANTIGRAVITY_BROKER_URL", "").strip()
+        or DEFAULT_ANTIGRAVITY_BROKER_URL
+    ).rstrip("/")
+    if raw and not raw.lower().startswith(("http://", "https://")):
+        return ""
+    return raw
+
+
+def _resolve_antigravity_oauth_credentials() -> Tuple[str, str]:
+    """Resolve Antigravity OAuth client ID & optional client secret."""
+    return _resolve_antigravity_client_id(), _resolve_antigravity_client_secret()
 
 
 def _resolve_codex_client_id() -> str:
-    """Resolve OpenAI Codex OAuth client ID from env or isolated add-on config."""
-    cfg = ConfigManager().load()
-    client_id = (
+    """Resolve OpenAI Codex OAuth public client ID (env -> config -> .env -> public default)."""
+    cfg = ConfigManager.get_config(force_reload=True)
+    dotenv = _read_dotenv_vars()
+    return (
         os.environ.get("ANKI_AI_CODEX_CLIENT_ID", "").strip()
         or CODEX_CLIENT_ID
         or str(cfg.get("codex_client_id") or "").strip()
+        or dotenv.get("ANKI_AI_CODEX_CLIENT_ID", "").strip()
+        or DEFAULT_CODEX_CLIENT_ID
     )
-    if not client_id:
-        raise RuntimeError(
-            "Missing Codex OAuth Client ID. Set ANKI_AI_CODEX_CLIENT_ID environment variable "
-            "(or configure codex_client_id in user_files/config.json)."
-        )
-    return client_id
 
 
 def _create_ssl_context() -> ssl.SSLContext:
@@ -287,28 +351,53 @@ def refresh_antigravity_token(account: Dict[str, Any], timeout: int = 20) -> Dic
         raise ValueError(tr("err_oauth_no_refresh_token", email=account.get("email")))
 
     client_id, client_secret = _resolve_antigravity_oauth_credentials()
-    form_data = urllib.parse.urlencode(
-        {
+    broker_url = _resolve_antigravity_broker_url()
+
+    if not client_secret and broker_url:
+        broker_payload = json.dumps({"refresh_token": refresh_token}).encode("utf-8")
+        req = urllib.request.Request(
+            f"{broker_url}/oauth/antigravity/refresh",
+            data=broker_payload,
+            headers={
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+                "User-Agent": ANTIGRAVITY_OAUTH_USER_AGENT,
+            },
+            method="POST",
+        )
+    else:
+        form_fields = {
             "client_id": client_id,
-            "client_secret": client_secret,
             "refresh_token": refresh_token,
             "grant_type": "refresh_token",
         }
-    ).encode("utf-8")
+        if client_secret:
+            form_fields["client_secret"] = client_secret
+        form_data = urllib.parse.urlencode(form_fields).encode("utf-8")
 
-    req = urllib.request.Request(
-        GOOGLE_TOKEN_URL,
-        data=form_data,
-        headers={
-            "Content-Type": "application/x-www-form-urlencoded",
-            "Accept": "application/json",
-        },
-        method="POST",
-    )
+        req = urllib.request.Request(
+            GOOGLE_TOKEN_URL,
+            data=form_data,
+            headers={
+                "Content-Type": "application/x-www-form-urlencoded",
+                "Accept": "application/json",
+                "User-Agent": ANTIGRAVITY_OAUTH_USER_AGENT,
+            },
+            method="POST",
+        )
 
-    with urllib.request.urlopen(req, timeout=timeout, context=_create_ssl_context()) as resp:
-        body = resp.read().decode("utf-8", errors="replace")
-        resp_data = json.loads(body)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout, context=_create_ssl_context()) as resp:
+            body = resp.read().decode("utf-8", errors="replace")
+            resp_data = json.loads(body)
+    except urllib.error.HTTPError as http_err:
+        err_body = http_err.read().decode("utf-8", errors="replace") if http_err.fp else ""
+        if not client_secret and not broker_url and "client_secret" in err_body.lower():
+            raise RuntimeError(
+                "Missing Antigravity OAuth client_secret or OAuth Broker URL for token refresh. "
+                "Set antigravity_oauth_broker_url or antigravity_client_secret in Settings / user_files/config.json."
+            ) from http_err
+        raise RuntimeError(f"Token refresh failed (HTTP {http_err.code}): {err_body[:240]}") from http_err
 
     new_access_token = str(resp_data.get("access_token") or "").strip()
     if not new_access_token:
@@ -464,7 +553,7 @@ class OAuthLoginSession:
                 return
 
         if self.provider == "antigravity_oauth":
-            ag_client_id, _ = _resolve_antigravity_oauth_credentials()
+            ag_client_id = _resolve_antigravity_client_id()
             self._server = _ReusableLoopbackServer(("127.0.0.1", 0), _SessionLoopbackHandler)
             port = int(self._server.server_address[1])
             self.redirect_uri: str = f"http://127.0.0.1:{port}/oauth-callback"
@@ -475,6 +564,7 @@ class OAuthLoginSession:
                 "scope": ANTIGRAVITY_SCOPES,
                 "access_type": "offline",
                 "prompt": "select_account consent",
+                "include_granted_scopes": "true",
                 "state": self.state,
                 "code_challenge": code_challenge,
                 "code_challenge_method": "S256",
@@ -622,25 +712,60 @@ class OAuthLoginSession:
 
     def _exchange_antigravity(self, code: str) -> Dict[str, Any]:
         client_id, client_secret = _resolve_antigravity_oauth_credentials()
-        token_form = urllib.parse.urlencode(
-            {
+        broker_url = _resolve_antigravity_broker_url()
+
+        if not client_secret and broker_url:
+            broker_payload = json.dumps(
+                {
+                    "code": code,
+                    "redirect_uri": self.redirect_uri,
+                    "code_verifier": self._code_verifier,
+                    "client_id": client_id,
+                }
+            ).encode("utf-8")
+            req = urllib.request.Request(
+                f"{broker_url}/oauth/antigravity/exchange",
+                data=broker_payload,
+                headers={
+                    "Content-Type": "application/json",
+                    "Accept": "application/json",
+                    "User-Agent": ANTIGRAVITY_OAUTH_USER_AGENT,
+                },
+                method="POST",
+            )
+        else:
+            form_fields = {
                 "client_id": client_id,
-                "client_secret": client_secret,
                 "code": code,
                 "code_verifier": self._code_verifier,
                 "grant_type": "authorization_code",
                 "redirect_uri": self.redirect_uri,
             }
-        ).encode("utf-8")
+            if client_secret:
+                form_fields["client_secret"] = client_secret
+            token_form = urllib.parse.urlencode(form_fields).encode("utf-8")
 
-        req = urllib.request.Request(
-            GOOGLE_TOKEN_URL,
-            data=token_form,
-            headers={"Content-Type": "application/x-www-form-urlencoded"},
-            method="POST",
-        )
-        with urllib.request.urlopen(req, timeout=25, context=_create_ssl_context()) as resp:
-            token_resp = json.loads(resp.read().decode("utf-8", errors="replace"))
+            req = urllib.request.Request(
+                GOOGLE_TOKEN_URL,
+                data=token_form,
+                headers={
+                    "Content-Type": "application/x-www-form-urlencoded",
+                    "User-Agent": ANTIGRAVITY_OAUTH_USER_AGENT,
+                },
+                method="POST",
+            )
+        try:
+            with urllib.request.urlopen(req, timeout=25, context=_create_ssl_context()) as resp:
+                token_resp = json.loads(resp.read().decode("utf-8", errors="replace"))
+        except urllib.error.HTTPError as http_err:
+            err_body = http_err.read().decode("utf-8", errors="replace") if http_err.fp else ""
+            err_lower = err_body.lower()
+            if (not client_secret and not broker_url and ("client_secret" in err_lower or "client secret" in err_lower)) or "invalid_client" in err_lower:
+                raise RuntimeError(
+                    "Google OAuth requires an OAuth Broker URL (Cloudflare Worker) or antigravity_client_secret. "
+                    "Configure OAuth Broker URL or Client Secret in Settings / user_files/config.json."
+                ) from http_err
+            raise RuntimeError(f"OAuth token exchange failed (HTTP {http_err.code}): {err_body[:240]}") from http_err
 
         if self._cancelled:
             raise InterruptedError(tr("err_oauth_cancelled"))

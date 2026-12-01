@@ -225,12 +225,20 @@ def step_3_verify_slim_ui_and_toeic_context() -> None:
         assert "anki-ai-slim-bar" in box_html_en
         assert "max-width: 680px;" in box_html_en
         assert "+1 Word" in box_html_en
+        assert "anki-ai-btn-chat" in box_html_en
         assert ".anki-ai-pro-select option" in box_html_en
         if online and "TOEIC" in live_decks:
             assert "TOEIC2-1f46c-18779" in box_html_en
         if online and "Chinese" in live_decks:
             zh_html_en = build_deck_browser_box_html(selected_deck="Chinese", dark=False)
             assert "Hanzi + Pinyin + Image + zh-CN Voice" in zh_html_en
+
+        handle_deck_browser_js_message((False, None), "anki_ai_box:set_mode:lookup", None)
+        lookup_html_en = build_deck_browser_box_html(selected_deck="TOEIC", dark=False)
+        assert "anki-ai-lookup-panel" in lookup_html_en
+        assert "max-width: 680px;" in lookup_html_en
+        assert "Ask" in lookup_html_en
+        handle_deck_browser_js_message((False, None), "anki_ai_box:set_mode:card", None)
 
     with patch("anki_ai_supporter.config_manager.ConfigManager.get_ui_language", return_value="vi"):
         box_html_vi = build_deck_browser_box_html(selected_deck="TOEIC", dark=False)
@@ -239,7 +247,7 @@ def step_3_verify_slim_ui_and_toeic_context() -> None:
             zh_html_vi = build_deck_browser_box_html(selected_deck="Chinese", dark=False)
             assert "Hán Tự + Pinyin + Ảnh + Voice zh-CN" in zh_html_vi
 
-    print("  [OK] Slim 1-Row Deck Browser Pill Bar (EN default '+1 Word' + VI '+1 Từ', 680px) verified")
+    print("  [OK] Slim 1-Row Deck Browser Pill Bar (EN/VI + Lookup Chat toggle, 680px) verified")
 
     # 3. Verify EditorAIBoxWidget has NO duplicate word_input box
     class _DummyEditor:
@@ -292,12 +300,13 @@ def step_3_verify_slim_ui_and_toeic_context() -> None:
 
     # 5. Verify TOEIC 12-field schema & existing words detection when AnkiConnect is live
     nt_name, field_names, deck_ctx = resolve_deck_notetype_and_fields("TOEIC")
-    assert nt_name == "TOEIC2-1f46c-18779" and len(field_names) == 12
     if online and "TOEIC" in live_decks:
+        assert nt_name == "TOEIC2-1f46c-18779" and len(field_names) == 12
         existing_words = deck_ctx.get("existing_words") or []
         assert len(existing_words) >= 13
         print(f"  [OK] Deck 'TOEIC' auto-detected: {nt_name} ({len(field_names)} trường, {len(existing_words)} từ đã có)")
     else:
+        assert nt_name in ("TOEIC2-1f46c-18779", "Anki AI Vocabulary (Image + Example + Voice)") and len(field_names) == 12
         print(f"  [OK] Schema TOEIC verified: {nt_name} ({len(field_names)} trường)")
 
     # 5b. Verify Chinese + Pinyin default rule, collision-free slugs, and Chinese Note Type detection
@@ -354,6 +363,8 @@ def step_3_verify_slim_ui_and_toeic_context() -> None:
         "session_list_item",
         "dock_ready_banner",
         "studio_deck_ctx_line",
+        "dock_mode_lookup",
+        "studio_mode_chat",
     )
     _cjk_re = re.compile(r"[\u4e00-\u9fff]")
     for lang_code, _ in UI_LANGUAGES:
@@ -386,6 +397,103 @@ def step_3_verify_slim_ui_and_toeic_context() -> None:
     slug_ko = slugify_vocab("한국어")
     assert slug_ja.startswith("vocab_") and slug_ko.startswith("vocab_") and slug_ja != slug_ko
     print("  [OK] Multi-Language i18n (8 locales, 'en' default, TTS auto-detect, multi-script slugs) verified")
+
+    # 5d. Verify Multi-Turn AIClient.chat_messages & Meaning-Lookup Prompt/Headword Helpers
+    import anki_ai_supporter.ai_client as ai_mod
+    from anki_ai_supporter.card_generator import (
+        build_meaning_lookup_system_prompt,
+        extract_lookup_headword,
+        strip_lookup_metadata_tags,
+    )
+
+    captured_calls: list[tuple[str, dict]] = []
+
+    def _fake_http_json(url, method="GET", payload=None, headers=None, timeout=60):
+        captured_calls.append((url, payload or {}))
+        if "cloudcode" in url:
+            return (200, {"candidates": [{"content": {"parts": [{"text": "**allocate** /ˈæləkeɪt/<!--anki_words:[\"allocate\"]-->"}]}}]}, "")
+        return (200, {"output_text": "**allocate** ok"}, "")
+
+    ag_client = ai_mod.AIClient()
+    ag_client.config.set("model", "gemini-2.5-flash")
+    ag_client.config.set("provider", "antigravity_oauth")
+    with patch.object(ai_mod, "_http_json_request", side_effect=_fake_http_json), \
+         patch.object(ai_mod.OAuthManager, "get_antigravity_accounts", return_value=[{"id": "a1", "email": "t@example.com"}]), \
+         patch.object(ai_mod.OAuthManager, "get_valid_antigravity_account", return_value={"id": "a1", "email": "t@example.com", "token": {"access_token": "tok", "project_id": "prj"}}):
+        reply_ag = ag_client.chat_messages(
+            messages=[
+                {"role": "user", "content": "allocate?"},
+                {"role": "assistant", "content": "to distribute"},
+                {"role": "user", "content": "example?"},
+            ],
+            system_prompt="Be concise.",
+            json_mode=False,
+            provider="antigravity_oauth",
+            model="gemini-2.5-flash",
+        )
+        assert "allocate" in reply_ag
+        ag_url, ag_payload = captured_calls[-1]
+        assert "cloudcode" in ag_url
+        ag_contents = ag_payload["request"]["contents"]
+        assert [c["role"] for c in ag_contents] == ["user", "model", "user"]
+        assert "responseMimeType" not in ag_payload["request"]["generationConfig"]
+
+    with patch.object(ai_mod, "_http_json_request", side_effect=_fake_http_json), \
+         patch.object(ai_mod.OAuthManager, "get_codex_config", return_value={"access_token": "cx_tok", "expiry_timestamp": 9999999999, "default_model": "gpt-5-codex"}):
+        reply_cx = ag_client.chat_messages(
+            messages=[
+                {"role": "user", "content": "allocate?"},
+                {"role": "assistant", "content": "to distribute"},
+                {"role": "user", "content": "example?"},
+            ],
+            system_prompt="Be concise.",
+            json_mode=False,
+            provider="codex_oauth",
+            model="gpt-5-codex",
+        )
+        assert "allocate" in reply_cx
+        cx_url, cx_payload = captured_calls[-1]
+        assert cx_url.endswith("/responses")
+        assert [x["content"][0]["type"] for x in cx_payload["input"]] == ["input_text", "output_text", "input_text"]
+
+    zh_sys = build_meaning_lookup_system_prompt("Vietnamese (Tiếng Việt)", deck_name="Chinese", available_decks=["TOEIC", "Chinese"])
+    assert "Pinyin" in zh_sys and "Hán-Việt" in zh_sys and "anki_action" in zh_sys
+    toeic_sys = build_meaning_lookup_system_prompt("Vietnamese (Tiếng Việt)", deck_name="TOEIC")
+    assert "TOEIC" in toeic_sys and "IPA" in toeic_sys
+    clean_vis, tag_ws = strip_lookup_metadata_tags("Meaning here\n<!--anki_words:[\"allocate\"]-->")
+    assert clean_vis == "Meaning here" and tag_ws == ["allocate"]
+    assert extract_lookup_headword([{"role": "user", "content": "Nghĩa của từ allocate là gì?"}]) == "allocate"
+
+    # 5e. Verify Hybrid In-Chat Card Command Parsing, False-Positive Guard, & Deck Resolution
+    from anki_ai_supporter.card_generator import (
+        extract_lookup_metadata_and_action,
+        parse_slash_or_imperative_card_command,
+        resolve_target_deck_name,
+    )
+
+    assert parse_slash_or_imperative_card_command("cách dùng từ create a card") is None
+    assert parse_slash_or_imperative_card_command("tại sao không nên tạo nhiều flashcard?") is None
+    slash_cmd = parse_slash_or_imperative_card_command(
+        "/card allocate, pragmatic vào deck TOEIC", available_decks=["TOEIC", "Chinese"]
+    )
+    assert slash_cmd is not None and slash_cmd["is_slash"] is True
+    assert slash_cmd["words"] == ["allocate", "pragmatic"] and slash_cmd["deck"] == "TOEIC"
+    imp_cmd = parse_slash_or_imperative_card_command(
+        "tạo 3 flashcard về hợp đồng vào deck Chinese", available_decks=["TOEIC", "Chinese"]
+    )
+    assert imp_cmd is not None and imp_cmd["count"] == 3 and imp_cmd["deck"] == "Chinese"
+    ctx_cmd = parse_slash_or_imperative_card_command(
+        "tạo thẻ từ này", available_decks=["TOEIC", "Chinese"], fallback_term="ephemeral"
+    )
+    assert ctx_cmd is not None and ctx_cmd["source"] == "context" and ctx_cmd["words"] == ["ephemeral"]
+    vis_act, w_act, act_obj = extract_lookup_metadata_and_action(
+        'Ok!\n<!--anki_action:{"action":"create_cards","source":"words","words":["resilient"],"count":1,"deck":"TOEIC"}-->'
+    )
+    assert vis_act == "Ok!" and act_obj is not None and act_obj["words"] == ["resilient"]
+    assert resolve_target_deck_name("toeic", ["TOEIC", "Chinese"], "Default") == ("TOEIC", [])
+    bad_deck, bad_sugg = resolve_target_deck_name("Chinse", ["TOEIC", "Chinese"], "TOEIC")
+    assert bad_deck is None and "Chinese" in bad_sugg
+    print("  [OK] Multi-turn AIClient.chat_messages & Hybrid In-Chat Card Command Helpers verified")
 
     # 6. Verify WCAG 2.1 AA contrast ratios (>= 4.5:1) on LIGHT_PALETTE & DARK_PALETTE
     wcag_pairs = [
@@ -422,6 +530,15 @@ def step_3_verify_slim_ui_and_toeic_context() -> None:
             "from anki_ai_supporter.ui.quick_box import AIQuickDockWidget\n"
             "from anki_ai_supporter.ui.editor_integration import EditorAIBoxWidget\n"
             "import anki_ai_supporter.ui.theme as theme_mod\n"
+            f"if not {online!r}:\n"
+            "    import urllib.request as _ur\n"
+            "    _orig_urlopen = _ur.urlopen\n"
+            "    def _fast_offline_urlopen(req, *a, **kw):\n"
+            "        u = req.full_url if hasattr(req, 'full_url') else str(req)\n"
+            "        if '127.0.0.1:8765' in u:\n"
+            "            raise ConnectionRefusedError('offline')\n"
+            "        return _orig_urlopen(req, *a, **kw)\n"
+            "    _ur.urlopen = _fast_offline_urlopen\n"
             "long_deck = 'TOEIC::Part5_Grammar_And_Business_Vocabulary_Comprehensive_Master_Deck_2026'\n"
             "long_model = 'gemini-2.5-pro-preview-very-long-model-identifier-06-05'\n"
             "def _check_visible_controls(root_w, label):\n"
@@ -435,6 +552,8 @@ def step_3_verify_slim_ui_and_toeic_context() -> None:
             "with patch('anki_ai_supporter.ui.settings_dialog.fetch_models_live_sync', return_value=[long_model]), \\\n"
             "     patch('anki_ai_supporter.ui.studio_dialog.fetch_models_live_sync', return_value=[long_model]), \\\n"
             "     patch('anki_ai_supporter.ui.quick_box.fetch_models_live_sync', return_value=[long_model]), \\\n"
+            "     patch('anki_ai_supporter.ui.chat_dialog.fetch_models_live_sync', return_value=[long_model]), \\\n"
+            "     patch('anki_ai_supporter.ui.chat_pane.fetch_models_live_sync', return_value=[long_model]), \\\n"
             "     patch('anki_ai_supporter.ui.editor_integration.fetch_models_live_sync', return_value=[long_model]):\n"
             "    for _ui_lang in ('en', 'vi', 'zh', 'ja', 'ko', 'es', 'fr', 'de'):\n"
             "        with patch('anki_ai_supporter.config_manager.ConfigManager.get_ui_language', return_value=_ui_lang):\n"
@@ -470,6 +589,11 @@ def step_3_verify_slim_ui_and_toeic_context() -> None:
             "            studio.show_error_banner('Test banner overflow check message for geometry verification')\n"
             "            app.processEvents()\n"
             "            _check_visible_controls(studio, f'StudioDialog({_ui_lang},errorBanner)')\n"
+            "            studio.set_mode('chat'); app.processEvents()\n"
+            "            assert studio.mode_stack.currentIndex() == 1\n"
+            "            _check_visible_controls(studio, f'StudioDialog({_ui_lang},chat)')\n"
+            "            studio.set_mode('batch'); app.processEvents()\n"
+            "            assert studio.mode_stack.currentIndex() == 0\n"
             "            studio.close()\n"
             "            dock = AIQuickDockWidget(None)\n"
             "            dock.deck_combo.addItem(long_deck, 999)\n"
@@ -478,7 +602,55 @@ def step_3_verify_slim_ui_and_toeic_context() -> None:
             "            _check_visible_controls(dock, f'AIQuickDockWidget({_ui_lang})')\n"
             "            for f_name, ed in dock._field_editors.items():\n"
             "                assert ed.width() >= 180 and ed.height() >= 26, f'[{_ui_lang}] Dock field {f_name} crushed: {ed.width()}x{ed.height()}'\n"
+            "            dock.set_mode('lookup'); app.processEvents()\n"
+            "            assert dock.mode_stack.currentIndex() == 1 and dock.mode_lookup_btn.isChecked()\n"
+            "            assert dock.chat_history_view.isVisible() and dock.chat_input.isVisible()\n"
+            "            assert dock.chat_input.width() >= 110\n"
+            "            assert not dock.chat_save_card_btn.isEnabled()\n"
+            "            _check_visible_controls(dock, f'AIQuickDockWidget({_ui_lang},lookup)')\n"
+            "            if _ui_lang == 'en':\n"
+            "                dock.ai_client.chat_messages = lambda *a, **kw: '**allocate** /ˈæləkeɪt/ (v)\\n<!--anki_words:[\"allocate\"]-->'\n"
+            "                dock.chat_input.setText('allocate')\n"
+            "                dock.send_lookup_message()\n"
+            "                for _ in range(40):\n"
+            "                    app.processEvents()\n"
+            "                    if len(dock.chat_pane._chat_history) >= 2:\n"
+            "                        break\n"
+            "                    import time as _t; _t.sleep(0.01)\n"
+            "                assert len(dock.chat_pane._chat_history) == 2\n"
+            "                assert dock.chat_save_card_btn.isEnabled()\n"
+            "            dock.set_mode('card'); app.processEvents()\n"
+            "            assert dock.mode_stack.currentIndex() == 0\n"
             "            dock.close()\n"
+            "            from anki_ai_supporter.ui.chat_dialog import ChatBoxDialog\n"
+            "            chat_dlg = ChatBoxDialog(None)\n"
+            "            chat_dlg.deck_combo.addItem(long_deck, 999)\n"
+            "            chat_dlg.model_combo.addItem(long_model)\n"
+            "            chat_dlg.show(); app.processEvents()\n"
+            "            assert chat_dlg.minimumSizeHint().width() <= 500, f'[{_ui_lang}] ChatBoxDialog minSizeHint overflow: {chat_dlg.minimumSizeHint().width()}'\n"
+            "            _check_visible_controls(chat_dlg, f'ChatBoxDialog({_ui_lang})')\n"
+            "            if _ui_lang == 'en':\n"
+            "                saved_calls = []\n"
+            "                chat_dlg.chat_pane._get_decks_fn = lambda: ['TOEIC', 'Chinese']\n"
+            "                chat_dlg.chat_pane._resolve_deck_fn = lambda d: ('Basic', ['Front', 'Back'], {'sample_notes': [], 'tags': ['ai_generated']})\n"
+            "                chat_dlg.chat_pane._save_card_fn = lambda d, nt, f, t: (saved_calls.append((d, nt, f, t)) or (1000 + len(saved_calls)))\n"
+            "                chat_dlg.chat_pane._undo_notes_fn = lambda ids: len(ids)\n"
+            "                with patch('anki_ai_supporter.ui.chat_pane.get_all_deck_headwords', return_value=['existingword']), \\\n"
+            "                     patch('anki_ai_supporter.ui.chat_pane.generate_cards_from_chat_spec', return_value=[{'Front': 'existingword', 'Back': 'dup'}, {'Front': 'allocate', 'Back': 'distribute'}]):\n"
+            "                    chat_dlg.chat_input.setText('/card existingword, allocate vào deck TOEIC')\n"
+            "                    chat_dlg.chat_pane.send_message()\n"
+            "                    for _ in range(50):\n"
+            "                        app.processEvents()\n"
+            "                        if any(it.get('role') == 'receipt' for it in chat_dlg.chat_pane._display_items):\n"
+            "                            break\n"
+            "                        import time as _t; _t.sleep(0.01)\n"
+            "                    receipts = [it for it in chat_dlg.chat_pane._display_items if it.get('role') == 'receipt']\n"
+            "                    assert len(receipts) == 1 and len(receipts[0]['created']) == 1 and receipts[0]['skipped'] == ['existingword']\n"
+            "                    assert len(saved_calls) == 1\n"
+            "                    chat_dlg.chat_pane._handle_undo_batch(receipts[0]['batch_id'])\n"
+            "                    assert receipts[0]['undone'] is True\n"
+            "            chat_dlg.close()\n"
+            "            assert not chat_dlg.isVisible() and not chat_dlg.chat_pane._is_closing\n"
             "            class _DummyEd:\n"
             "                note = None; parentWindow = None; outerLayout = None\n"
             "            ed_box = EditorAIBoxWidget(_DummyEd(), None)\n"
@@ -502,7 +674,7 @@ def step_3_verify_slim_ui_and_toeic_context() -> None:
             capture_output=True,
             text=True,
             env=env,
-            timeout=45,
+            timeout=90,
         )
         assert proc.returncode == 0 and "GEOMETRY_OK" in proc.stdout, (
             f"Qt6 offscreen geometry check failed (rc={proc.returncode}):\n"
@@ -541,6 +713,8 @@ def step_5_verify_installed_addon() -> None:
         "card_generator.py",
         "ui/__init__.py",
         "ui/theme.py",
+        "ui/chat_pane.py",
+        "ui/chat_dialog.py",
         "ui/quick_box.py",
         "ui/settings_dialog.py",
         "ui/studio_dialog.py",

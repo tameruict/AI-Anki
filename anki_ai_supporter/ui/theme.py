@@ -295,6 +295,12 @@ SVG_INNER_PATHS: Dict[str, str] = {
         '<rect width="14" height="14" x="8" y="8" rx="2" ry="2"/>'
         '<path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/>'
     ),
+    "message": (
+        '<path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>'
+    ),
+    "stop": (
+        '<rect width="12" height="12" x="6" y="6" rx="2"/>'
+    ),
     "x": '<path d="M18 6 6 18"/><path d="m6 6 12 12"/>',
 }
 
@@ -553,6 +559,31 @@ def get_pro_max_stylesheet(dark: Optional[bool] = None) -> str:
     }}
     QPushButton#destructiveBtn:hover {{
         background-color: {p['destructive_bg']};
+    }}
+    QPushButton#modeTabBtn {{
+        background-color: {p['card_alt']};
+        color: {p['muted_foreground']};
+        border: 1px solid {p['border']};
+        border-radius: 6px;
+        padding: 4px 10px;
+        font-weight: 600;
+    }}
+    QPushButton#modeTabBtn:hover {{
+        color: {p['foreground']};
+        border-color: {p['primary']};
+    }}
+    QPushButton#modeTabBtn:checked {{
+        background-color: {p['primary']};
+        color: {p['on_primary']};
+        border: 1px solid {p['primary']};
+        font-weight: 700;
+    }}
+    QTextBrowser#lookupChatHistory {{
+        background-color: {p['card']};
+        color: {p['foreground']};
+        border: 1px solid {p['border']};
+        border-radius: 8px;
+        padding: 6px;
     }}
     QPushButton#ctaBtn:disabled, QPushButton#generateBtn:disabled,
     QPushButton#primaryTealBtn:disabled, QPushButton#importBtn:disabled,

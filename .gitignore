@@ -1,6 +1,10 @@
 # Add-on runtime secrets & user data (NEVER commit)
 anki_ai_supporter/user_files/
 anki_ai_supporter/meta.json
+.env
+.dev.vars
+cloudflare-oauth-broker/.dev.vars
+cloudflare-oauth-broker/.wrangler/
 
 # Build & packaging outputs
 dist/

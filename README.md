@@ -66,6 +66,7 @@
 | **1-Row Minimal Footprint** | Adds a slim pill bar directly inside Anki's Deck Browser (`max-width: 680px`) and a `34px` toolbar strip in the Add/Edit Editor — zero startup dock clutter. |
 | **1-Click Card Creation & Auto-Fill** | Type a word and hit `Enter` (or leave empty and click **⚡ +1 Word**) to generate a complete, non-duplicate flashcard straight into your target deck. |
 | **AI Deck Studio (`Ctrl+Shift+A`)** | Batch-generate multiple cards by topic, target language, or deck context with a preview table and **1-Click Generate & Save**. |
+| **Modeless Chat Box & In-Chat Cards (`Ctrl+Shift+C`)** | Ask vocabulary meanings in multi-turn chat (`MeaningChatPane`) and create flashcards directly via `/card`, `/add`, or natural language with full-deck duplicate guard & 1-click **Undo**. |
 | **100% Isolated OAuth Vault** | Private PKCE OAuth2 sessions for **Antigravity** and **OpenAI Codex** stored exclusively in `anki_ai_supporter/user_files/oauth_vault.json`. Never reads or overwrites external CLI/IDE credentials, never forces browser auto-open (copyable OAuth link + loopback/manual callback). |
 | **Custom OpenAI-Compatible Endpoint** | Connect any local or remote `/v1/chat/completions` or `/v1/responses` provider with zero credential leakage and instant `0ms` tab switching + async model discovery. |
 | **Smart Deck Schema & Duplicate Guard** | Inspects each deck's Note Type (from 2-field Basic up to 12-field TOEIC or custom schemas), matches existing card style, and checks existing notes to skip duplicates. |
@@ -96,10 +97,11 @@ python scripts/package_addon.py
 # Output: dist/anki_ai_supporter.ankiaddon
 ```
 
-### 🔐 OAuth Configuration (BYO Credentials)
-This repository ships with **zero embedded OAuth client IDs or client secrets**.
+### 🔐 OAuth Configuration & Zero Embedded Secrets
+This repository ships with **zero embedded OAuth client secrets**.
+- **Antigravity OAuth** uses the public OAuth Client ID together with the companion [Cloudflare Worker OAuth Broker](cloudflare-oauth-broker/README.md) (or your own broker URL / `ANKI_AI_ANTIGRAVITY_CLIENT_SECRET` via `.env` / Settings).
+- **OpenAI Codex OAuth** uses public PKCE login out of the box (overridable via `ANKI_AI_CODEX_CLIENT_ID`).
 - **Custom Base URL** works out of the box with any OpenAI-compatible local or remote endpoint.
-- To use **Antigravity OAuth** or **OpenAI Codex OAuth**, supply your own OAuth credentials via environment variables (`ANKI_AI_ANTIGRAVITY_CLIENT_ID`, `ANKI_AI_ANTIGRAVITY_CLIENT_SECRET`, `ANKI_AI_CODEX_CLIENT_ID`) or in `anki_ai_supporter/user_files/config.json` (`antigravity_client_id`, `antigravity_client_secret`, `codex_client_id`).
 
 ---
 
@@ -110,6 +112,7 @@ This repository ships with **zero embedded OAuth client IDs or client secrets**.
 | `Enter` | Deck Browser Pill Bar | Generate & add 1 new card to selected deck (auto-picks a word if empty) |
 | `Ctrl+Shift+G` | Add / Edit Card Editor | **⚡ AI Fill** — populate all remaining fields from the headword |
 | `Ctrl+Shift+A` | Global (Anki Main Window) | Open **AI Deck Studio** for batch generation & preview |
+| `Ctrl+Shift+C` | Global (Anki Main Window) | Open modeless **Vocabulary Chat & In-Chat Card Box** |
 | `Ctrl+Shift+B` | Global (Anki Main Window) | Toggle opt-in **Docked AI Box** side panel |
 
 ---
@@ -184,6 +187,7 @@ Building and maintaining Anki add-ons, multi-provider OAuth flows, and media pip
 
 ## 📚 Additional Docs & License
 
-- [Technical & UX Specification (EGM v2.0 – v2.4)](docs/EGM_SPEC.md)
+- [Technical & UX Specification (EGM v2.0 – v2.6)](docs/EGM_SPEC.md)
+- [Cloudflare Worker OAuth Broker Guide](cloudflare-oauth-broker/README.md)
 - [Design System Tokens](design-system/anki-ai-supporter/MASTER.md)
 - Licensed under the [MIT License](LICENSE).

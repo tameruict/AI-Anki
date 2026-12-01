@@ -33,11 +33,14 @@ except ImportError:
         QFrame = _HeadlessStub  # type: ignore
         QLabel = _HeadlessStub  # type: ignore
         QPushButton = _HeadlessStub  # type: ignore
+        QButtonGroup = _HeadlessStub  # type: ignore
         QCheckBox = _HeadlessStub  # type: ignore
         QComboBox = _HeadlessStub  # type: ignore
         QLineEdit = _HeadlessStub  # type: ignore
         QSpinBox = _HeadlessStub  # type: ignore
         QPlainTextEdit = _HeadlessStub  # type: ignore
+        QTextBrowser = _HeadlessStub  # type: ignore
+        QStackedWidget = _HeadlessStub  # type: ignore
         QGroupBox = _HeadlessStub  # type: ignore
         QTableWidget = _HeadlessStub  # type: ignore
         QTableWidgetItem = _HeadlessStub  # type: ignore
@@ -79,6 +82,7 @@ from ..i18n import (
     qt_escape_amp,
     tr,
 )
+from .chat_pane import MeaningChatPane
 from .settings_dialog import (
     MODEL_INPUT_PLACEHOLDER,
     PROVIDER_LABELS,
@@ -156,9 +160,11 @@ class StudioDialog(QDialog):
         self.card_gen = CardGenerator(self.ai_client, self.config_mgr)
 
         self._active_worker: Optional[AsyncTaskWorker] = None
+        self._save_lookup_worker: Optional[AsyncTaskWorker] = None
         self._bg_workers: List[QThread] = []
         self._model_fetch_seq: int = 0
         self._is_closing: bool = False
+        self._mode: str = "batch"
         self._notetypes_cache: List[Dict[str, Any]] = []
         self._current_fields: List[str] = ["Front", "Back"]
         self._deck_context: Dict[str, Any] = {}
@@ -173,11 +179,15 @@ class StudioDialog(QDialog):
     def closeEvent(self, event: Any) -> None:
         self._is_closing = True
         self._model_fetch_seq += 1
+        if hasattr(self, "chat_pane") and self.chat_pane is not None:
+            self.chat_pane.mark_closing()
         super().closeEvent(event)
 
     def reject(self) -> None:
         self._is_closing = True
         self._model_fetch_seq += 1
+        if hasattr(self, "chat_pane") and self.chat_pane is not None:
+            self.chat_pane.mark_closing()
         super().reject()
 
     def _setup_styles(self) -> None:
@@ -327,12 +337,46 @@ class StudioDialog(QDialog):
 
         root.addWidget(header_frame)
 
+        # 1b. Mode Switcher Row: Batch Cards (index 0, default) | Meaning Chat (index 1)
+        mode_row = QHBoxLayout()
+        mode_row.setSpacing(6)
+        self.mode_group = QButtonGroup(self)
+        self.mode_group.setExclusive(True)
+
+        self.mode_batch_btn = QPushButton(qt_escape_amp(tr("studio_mode_batch", self._ui_lang)))
+        self.mode_batch_btn.setObjectName("modeTabBtn")
+        self.mode_batch_btn.setCheckable(True)
+        self.mode_batch_btn.setChecked(True)
+        self.mode_batch_btn.setMinimumHeight(28)
+        self.mode_batch_btn.setIcon(get_svg_icon("layers", t.get("on_primary", "#FFFFFF"), 14))
+        self.mode_batch_btn.clicked.connect(lambda: self.set_mode("batch"))
+        self.mode_group.addButton(self.mode_batch_btn)
+        mode_row.addWidget(self.mode_batch_btn)
+
+        self.mode_chat_btn = QPushButton(qt_escape_amp(tr("studio_mode_chat", self._ui_lang)))
+        self.mode_chat_btn.setObjectName("modeTabBtn")
+        self.mode_chat_btn.setCheckable(True)
+        self.mode_chat_btn.setChecked(False)
+        self.mode_chat_btn.setMinimumHeight(28)
+        self.mode_chat_btn.setIcon(get_svg_icon("message", t["muted_foreground"], 14))
+        self.mode_chat_btn.clicked.connect(lambda: self.set_mode("chat"))
+        self.mode_group.addButton(self.mode_chat_btn)
+        mode_row.addWidget(self.mode_chat_btn)
+        mode_row.addStretch(1)
+        root.addLayout(mode_row)
+
+        self.mode_stack = QStackedWidget()
+        self.batch_mode_page = QWidget()
+        batch_layout = QVBoxLayout(self.batch_mode_page)
+        batch_layout.setContentsMargins(0, 0, 0, 0)
+        batch_layout.setSpacing(6)
+
         # 2. Compact Prompt Input & 1-Click Controls
         self.prompt_edit = QPlainTextEdit()
         self.prompt_edit.setPlaceholderText(tr("studio_prompt_ph", self._ui_lang))
-        self.prompt_edit.setMinimumHeight(68)
-        self.prompt_edit.setMaximumHeight(95)
-        root.addWidget(self.prompt_edit)
+        self.prompt_edit.setMinimumHeight(64)
+        self.prompt_edit.setMaximumHeight(90)
+        batch_layout.addWidget(self.prompt_edit)
 
         options_row = QHBoxLayout()
         options_row.setSpacing(6)
@@ -355,6 +399,7 @@ class StudioDialog(QDialog):
         _configure_compact_combo(self.lang_combo, min_chars=12, popup_min_width=240)
         self.lang_combo.setMinimumWidth(150)
         self.lang_combo.addItems(list(CARD_LANGUAGE_PRESETS))
+        self.lang_combo.currentTextChanged.connect(lambda _t: self._refresh_chat_context_badges())
         options_row.addWidget(self.lang_combo, 2)
 
         self.tags_label = QLabel(tr("studio_tags_label", self._ui_lang))
@@ -363,7 +408,7 @@ class StudioDialog(QDialog):
         self.tags_edit.setMinimumWidth(115)
         self.tags_edit.setMinimumHeight(28)
         options_row.addWidget(self.tags_edit, 1)
-        root.addLayout(options_row)
+        batch_layout.addLayout(options_row)
 
         controls_row = QHBoxLayout()
         controls_row.setSpacing(6)
@@ -406,14 +451,42 @@ class StudioDialog(QDialog):
             except Exception:
                 pass
 
-        root.addLayout(controls_row)
+        batch_layout.addLayout(controls_row)
 
         # 3. Preview Table Area
         self.table = QTableWidget(0, 3)
         self.table.setAlternatingRowColors(True)
         self.table.horizontalHeader().setStretchLastSection(True)
         self.table.verticalHeader().setDefaultSectionSize(30)
-        root.addWidget(self.table, 1)
+        batch_layout.addWidget(self.table, 1)
+
+        self.mode_stack.addWidget(self.batch_mode_page)
+
+        # Page 1: Meaning Lookup Chat Mode
+        self.chat_mode_page = QWidget()
+        chat_page_layout = QVBoxLayout(self.chat_mode_page)
+        chat_page_layout.setContentsMargins(0, 0, 0, 0)
+        chat_page_layout.setSpacing(6)
+        self.chat_pane = MeaningChatPane(
+            ai_client=self.ai_client,
+            config_mgr=self.config_mgr,
+            bg_workers=self._bg_workers,
+            get_context_fn=self._get_chat_context,
+            on_save_card_fn=self._on_save_card_from_chat,
+            on_status_fn=self._on_chat_status,
+            allow_draft=False,
+            on_cards_saved_fn=lambda deck: (
+                self._on_deck_changed(self.deck_combo.currentIndex())
+                if deck == self.deck_combo.currentText().strip()
+                else None
+            ),
+            parent=self.chat_mode_page,
+        )
+        chat_page_layout.addWidget(self.chat_pane, 1)
+        self.mode_stack.addWidget(self.chat_mode_page)
+        self.mode_stack.setCurrentIndex(0)
+
+        root.addWidget(self.mode_stack, 1)
 
         # 4. Compact Footer Bar
         footer_row = QHBoxLayout()
@@ -512,6 +585,11 @@ class StudioDialog(QDialog):
         self.remove_btn.setText(qt_escape_amp(tr("studio_btn_remove", code)))
         self.close_btn.setText(qt_escape_amp(tr("close_btn", code)))
         self.import_btn.setText(qt_escape_amp(tr("studio_btn_import", code)))
+        self.mode_batch_btn.setText(qt_escape_amp(tr("studio_mode_batch", code)))
+        self.mode_chat_btn.setText(qt_escape_amp(tr("studio_mode_chat", code)))
+        self._sync_mode_button_icons()
+        if hasattr(self, "chat_pane") and self.chat_pane is not None:
+            self.chat_pane.retranslate_ui(code)
         self.status_label.setText(tr("studio_ready", code))
 
         cur_prov = str(self.provider_combo.currentData() or "antigravity_oauth")
@@ -526,6 +604,204 @@ class StudioDialog(QDialog):
 
         if self.deck_combo.count() > 0:
             self._on_deck_changed(self.deck_combo.currentIndex())
+
+    def _sync_mode_button_icons(self) -> None:
+        t = self._tokens
+        on_primary = t.get("on_primary", "#FFFFFF")
+        is_chat = self._mode == "chat"
+        self.mode_batch_btn.setIcon(
+            get_svg_icon("layers", t["muted_foreground"] if is_chat else on_primary, 14)
+        )
+        self.mode_chat_btn.setIcon(
+            get_svg_icon("message", on_primary if is_chat else t["muted_foreground"], 14)
+        )
+
+    def set_mode(self, mode: str) -> None:
+        target = "chat" if str(mode or "").strip().lower() == "chat" else "batch"
+        self._mode = target
+        is_chat = target == "chat"
+        if is_chat:
+            self.mode_chat_btn.setChecked(True)
+            self.mode_stack.setCurrentIndex(1)
+            self._refresh_chat_context_badges()
+            self.chat_pane.chat_input.setFocus()
+        else:
+            self.mode_batch_btn.setChecked(True)
+            self.mode_stack.setCurrentIndex(0)
+        self.select_all_btn.setVisible(not is_chat)
+        self.remove_btn.setVisible(not is_chat)
+        self.import_btn.setVisible(not is_chat)
+        self._sync_mode_button_icons()
+
+    def _refresh_chat_context_badges(self) -> None:
+        if hasattr(self, "chat_pane") and self.chat_pane is not None:
+            self.chat_pane.refresh_context_badges()
+
+    def _get_chat_context(self) -> Tuple[str, str, List[str], List[str], str, str, str]:
+        deck_name = self.deck_combo.currentText().strip() or "TOEIC"
+        nt_data = self.notetype_combo.currentData() or {}
+        nt_name = str(nt_data.get("name") or self._deck_context.get("note_type_name") or "Basic")
+        field_names = list(self._current_fields or ["Front", "Back"])
+        existing_words = list(self._deck_context.get("existing_words") or [])
+        provider = str(self.provider_combo.currentData() or ConfigManager.get_provider()).strip()
+        model = self.model_combo.currentText().strip()
+        if is_legacy_fake_model(model):
+            model = ""
+        card_lang = self.lang_combo.currentText().strip() or ConfigManager.get_card_language()
+        return deck_name, nt_name, field_names, existing_words, provider, model, card_lang
+
+    def _on_chat_status(self, text: str, is_error: bool = False) -> None:
+        if is_error:
+            self.show_error_banner(text)
+        else:
+            self.hide_error_banner()
+            self.status_label.setText(text)
+
+    def _on_save_card_from_chat(self, term: str, context_note: str, _auto_save: bool) -> None:
+        try:
+            if self._save_lookup_worker is not None and self._save_lookup_worker.isRunning():
+                return
+        except RuntimeError:
+            self._save_lookup_worker = None
+
+        deck_name, nt_name, field_names, existing_words, provider, model_name, card_lang = (
+            self._get_chat_context()
+        )
+        if not model_name:
+            self.show_error_banner(tr("studio_model_required", self._ui_lang), focus_widget=self.model_combo)
+            return
+
+        deck_id = int(self.deck_combo.currentData() or 1)
+        nt_data = self.notetype_combo.currentData() or {}
+        notetype_id = nt_data.get("id")
+        sample_notes = self._deck_context.get("sample_notes") or []
+        tags = [t.strip() for t in self.tags_edit.text().split() if t.strip()] or ["ai_generated"]
+        extra = (
+            f"Match the exact word sense and nuance explained in this lookup note:\n{context_note}"
+            if context_note
+            else ""
+        )
+
+        self.chat_pane.set_saving_busy(True)
+        self.status_label.setText(
+            tr("dock_saving_lookup_status", self._ui_lang, term=term or "card")
+        )
+        self_ref = weakref.ref(self)
+
+        def _task() -> Dict[str, str]:
+            if term and len(term.split()) <= 4:
+                seed: Dict[str, str] = {f: "" for f in field_names}
+                hw_key = next(
+                    (
+                        f
+                        for f in field_names
+                        if f.strip().lower()
+                        in ("hanzi", "target word", "word", "front", "term", "vocabulary")
+                    ),
+                    field_names[0],
+                )
+                seed[hw_key] = term
+                return self.card_gen.autofill_note_fields(
+                    note_type_name=nt_name,
+                    current_fields_dict=seed,
+                    language=card_lang,
+                    provider=provider,
+                    model=model_name,
+                    overwrite_existing=False,
+                    deck_name=deck_name,
+                    sample_notes=sample_notes,
+                    existing_words=existing_words,
+                    extra_instructions=extra,
+                )
+            cards = self.card_gen.generate_cards_batch(
+                topic_or_text=term or context_note[:120],
+                note_type_name=nt_name,
+                field_names=field_names,
+                count=1,
+                language=card_lang,
+                extra_instructions=extra,
+                provider=provider,
+                model=model_name,
+                deck_name=deck_name,
+                sample_notes=sample_notes,
+                existing_words=existing_words,
+            )
+            if not cards:
+                raise RuntimeError(tr("studio_no_cards_err", self._ui_lang))
+            return cards[0]
+
+        worker = AsyncTaskWorker(_task, None)
+        register_bg_worker(worker, self._bg_workers)
+        self._save_lookup_worker = worker
+
+        def _done(card: Dict[str, str]) -> None:
+            dlg = self_ref()
+            if dlg is None or dlg._is_closing:
+                return
+            try:
+                dlg.chat_pane.set_saving_busy(False)
+                if mw is not None and getattr(mw, "col", None) is not None:
+                    model_obj = (
+                        mw.col.models.get(notetype_id)
+                        if notetype_id
+                        else mw.col.models.by_name(nt_name)
+                    ) or mw.col.models.by_name(nt_name)
+                    if not model_obj:
+                        raise RuntimeError(tr("studio_notetype_missing", dlg._ui_lang, nt=nt_name))
+                    note = mw.col.new_note(model_obj)
+                    for f_name, f_val in card.items():
+                        if f_name in note:
+                            note[f_name] = str(f_val or "")
+                    for tag in tags:
+                        note.add_tag(tag)
+                    try:
+                        mw.col.add_note(note, deck_id)
+                    except AttributeError:
+                        note.model()["did"] = deck_id
+                        mw.col.addNote(note)
+                    try:
+                        mw.reset()
+                    except Exception:
+                        pass
+                else:
+                    dlg._ankiconnect_invoke(
+                        "addNotes",
+                        {
+                            "notes": [
+                                {
+                                    "deckName": deck_name,
+                                    "modelName": nt_name,
+                                    "fields": card,
+                                    "tags": tags,
+                                    "options": {"allowDuplicate": True},
+                                }
+                            ]
+                        },
+                    )
+                dlg._on_deck_changed(dlg.deck_combo.currentIndex())
+                dlg.status_label.setText(
+                    tr("studio_saved_status", dlg._ui_lang, count=1, deck=deck_name)
+                )
+                tooltip(tr("studio_saved_tip", dlg._ui_lang, count=1, deck=deck_name), parent=dlg)
+            except Exception as exc:
+                dlg.chat_pane.set_saving_busy(False)
+                dlg.show_error_banner(tr("studio_save_err", dlg._ui_lang, err=exc))
+
+        def _err(err: str) -> None:
+            dlg = self_ref()
+            if dlg is None or dlg._is_closing:
+                return
+            try:
+                dlg.chat_pane.set_saving_busy(False)
+                dlg.show_error_banner(
+                    tr("studio_gen_err_banner", dlg._ui_lang, model=model_name, err=err[:220])
+                )
+            except RuntimeError:
+                pass
+
+        worker.succeeded.connect(_done)
+        worker.failed.connect(_err)
+        worker.start()
 
     def _load_quick_switcher_state(self) -> None:
         self._ui_lang = get_ui_language(self.config_mgr)
@@ -956,6 +1232,7 @@ class StudioDialog(QDialog):
         self.deck_context_label.setText(
             f"<span style='font-size:11.5px;color:{t['muted_foreground']};'>{ctx_html}</span>"
         )
+        self._refresh_chat_context_badges()
 
     def _on_generate_one_new_word_for_deck(self) -> None:
         self.count_spin.setValue(1)
@@ -963,8 +1240,11 @@ class StudioDialog(QDialog):
         self._on_generate_preview(auto_import=True)
 
     def _on_generate_preview(self, auto_import: bool = False) -> None:
-        if self._active_worker and self._active_worker.isRunning():
-            return
+        try:
+            if self._active_worker and self._active_worker.isRunning():
+                return
+        except RuntimeError:
+            self._active_worker = None
 
         model_name = self.model_combo.currentText().strip()
         if not model_name:

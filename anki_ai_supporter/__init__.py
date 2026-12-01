@@ -27,6 +27,7 @@ def _init_anki_addon() -> None:
         return
 
     from .i18n import get_ui_language, qt_escape_amp, register_ui_language_listener, tr
+    from .ui.chat_dialog import open_chat_box
     from .ui.editor_integration import setup_editor_and_browser_hooks
     from .ui.quick_box import setup_deck_browser_box, toggle_quick_dock
     from .ui.settings_dialog import open_settings_dialog
@@ -42,7 +43,7 @@ def _init_anki_addon() -> None:
     # 2. Register Slim 1-Row Main Deck Browser Pill Bar
     setup_deck_browser_box()
 
-    # 3. Register Tools menu items (Do NOT auto-open the right dock on startup!)
+    # 3. Register Tools menu items (Do NOT auto-open any dock/dialog on startup!)
     def _register_menu() -> None:
         if getattr(mw, "_anki_ai_supporter_menu_registered", False):
             return
@@ -59,6 +60,12 @@ def _init_anki_addon() -> None:
             qconnect(studio_action.triggered, lambda: open_studio_dialog(mw))
             tools_menu.addAction(studio_action)
 
+            chat_action = QAction(qt_escape_amp(tr("menu_chat", ui_lang)), mw)
+            chat_action.setIcon(get_svg_icon("message", size=16))
+            chat_action.setShortcut("Ctrl+Shift+C")
+            qconnect(chat_action.triggered, lambda: open_chat_box(mw))
+            tools_menu.addAction(chat_action)
+
             dock_action = QAction(qt_escape_amp(tr("menu_dock", ui_lang)), mw)
             dock_action.setIcon(get_svg_icon("panel_right", size=16))
             dock_action.setShortcut("Ctrl+Shift+B")
@@ -70,15 +77,21 @@ def _init_anki_addon() -> None:
             qconnect(settings_action.triggered, lambda: open_settings_dialog(mw))
             tools_menu.addAction(settings_action)
 
-            mw._anki_ai_supporter_actions = (studio_action, dock_action, settings_action)
+            mw._anki_ai_supporter_actions = (
+                studio_action,
+                chat_action,
+                dock_action,
+                settings_action,
+            )
 
             def _retranslate_menu(new_lang: str) -> None:
                 actions = getattr(mw, "_anki_ai_supporter_actions", None)
-                if not actions or len(actions) < 3:
+                if not actions or len(actions) < 4:
                     return
                 actions[0].setText(qt_escape_amp(tr("menu_studio", new_lang)))
-                actions[1].setText(qt_escape_amp(tr("menu_dock", new_lang)))
-                actions[2].setText(qt_escape_amp(tr("menu_settings", new_lang)))
+                actions[1].setText(qt_escape_amp(tr("menu_chat", new_lang)))
+                actions[2].setText(qt_escape_amp(tr("menu_dock", new_lang)))
+                actions[3].setText(qt_escape_amp(tr("menu_settings", new_lang)))
 
             register_ui_language_listener(_retranslate_menu)
 

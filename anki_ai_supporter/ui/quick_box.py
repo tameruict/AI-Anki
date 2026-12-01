@@ -41,11 +41,16 @@ except ImportError:
         QLineEdit = _QtStub  # type: ignore
         QPlainTextEdit = _QtStub  # type: ignore
         QPushButton = _QtStub  # type: ignore
+        QButtonGroup = _QtStub  # type: ignore
         QScrollArea = _QtStub  # type: ignore
+        QStackedWidget = _QtStub  # type: ignore
+        QTextBrowser = _QtStub  # type: ignore
+        QTextEdit = _QtStub  # type: ignore
         QVBoxLayout = _QtStub  # type: ignore
         QHBoxLayout = _QtStub  # type: ignore
         QGridLayout = _QtStub  # type: ignore
         QFormLayout = _QtStub  # type: ignore
+        QSizePolicy = _QtStub  # type: ignore
         QMessageBox = _QtStub  # type: ignore
         QThread = _QtStub  # type: ignore
         QTimer = _QtStub  # type: ignore
@@ -62,7 +67,13 @@ except ImportError:
 
 
 from ..ai_client import AIClient
-from ..card_generator import CardGenerator, inspect_deck_context
+from ..card_generator import (
+    CardGenerator,
+    build_meaning_lookup_system_prompt,
+    extract_lookup_headword,
+    inspect_deck_context,
+    strip_lookup_metadata_tags,
+)
 from ..config_manager import ConfigManager
 from ..oauth_providers import OAuthManager
 
@@ -81,6 +92,7 @@ from ..i18n import (
     register_ui_language_listener,
     tr,
 )
+from .chat_pane import MeaningChatPane, render_chat_history_html, trim_chat_history
 from .settings_dialog import (
     MODEL_INPUT_PLACEHOLDER,
     PROVIDER_LABELS,
@@ -105,11 +117,16 @@ from .theme import (
 SHORT_PROVIDER_LABELS: List[Tuple[str, str]] = get_short_provider_labels("en")
 
 _deck_browser_worker: Optional[AsyncTaskWorker] = None
+_deck_browser_chat_worker: Optional[AsyncTaskWorker] = None
 _deck_browser_model_worker: Optional[AsyncTaskWorker] = None
 _quick_dock_instance: Optional["AIQuickDockWidget"] = None
 _deck_browser_hooks_registered: bool = False
 _last_deck_browser_status_html: str = ""
 _last_selected_deck_name: str = ""
+_deck_browser_mode: str = "card"
+_deck_browser_chat_history: List[Dict[str, str]] = []
+_deck_browser_last_term: str = ""
+_deck_browser_last_reply: str = ""
 
 
 def _resolve_ensure_rich_notetype_fn() -> Any:
@@ -362,13 +379,16 @@ def build_deck_browser_box_html(
     selected_deck: str = "",
     status_html: str = "",
     dark: Optional[bool] = None,
+    mode: Optional[str] = None,
 ) -> str:
     """
     Build the sleek, ultra-compact 1-row HTML/CSS/JS Pill Bar rendered inside Anki's Deck Browser.
     Uses 0ms cached models (`AIClient.list_models(active_provider, live=False)`).
+    Supports toggling inline Meaning Lookup Chat mode (`mode='lookup'`) without widening the bar.
     """
     global _last_selected_deck_name
 
+    active_mode = "lookup" if (mode or _deck_browser_mode) == "lookup" else "card"
     p = get_palette(dark)
     ui_lang = get_ui_language()
     active_provider = ConfigManager.get_provider()
@@ -427,11 +447,55 @@ def build_deck_browser_box_html(
 
     svg_sparkles = get_inline_svg("sparkles", p["primary"], 15)
     svg_bolt = get_inline_svg("bolt", "currentColor", 13)
+    svg_send = get_inline_svg("send", "currentColor", 13)
+    svg_chat = get_inline_svg("message", p["on_primary"] if active_mode == "lookup" else "currentColor", 14)
     svg_book = get_inline_svg("book_open", "currentColor", 14)
     svg_settings = get_inline_svg("settings", "currentColor", 14)
+    svg_dock = get_inline_svg("panel_right", "currentColor", 13)
+    svg_trash = get_inline_svg("trash", "currentColor", 13)
 
     status_block = status_html or _last_deck_browser_status_html
-    if not status_block:
+    if active_mode == "lookup" and not status_html:
+        card_lang = ConfigManager.get_card_language()
+        if _deck_browser_chat_history:
+            chat_html = render_chat_history_html(
+                _deck_browser_chat_history,
+                palette=p,
+                ui_lang=ui_lang,
+                deck_name=target_deck,
+            )
+            term_label = _deck_browser_last_term or "..."
+            if len(term_label) > 18:
+                term_label = term_label[:16] + "…"
+            save_btn_html = (
+                f"<button type='button' id='anki-ai-lookup-save-btn' class='anki-ai-btn anki-ai-btn-cta' "
+                f"style='height:26px;padding:3px 9px;font-size:11.5px;' onclick='ankiAiSaveLookupToDeck()'>"
+                f"{svg_bolt} <span>{html.escape(tr('quick_btn_save_lookup', ui_lang, term=term_label, deck=target_deck))}</span></button>"
+            )
+            panel_body = (
+                f"<div id='anki-ai-lookup-messages' style='max-height:220px;overflow-y:auto;padding:6px 8px;"
+                f"margin-top:5px;background:{p['card']};border:1px solid {p['border']};border-radius:6px;'>"
+                f"{chat_html}</div>"
+                f"<div id='anki-ai-lookup-actions' style='display:flex;align-items:center;justify-content:space-between;"
+                f"gap:6px;margin-top:5px;'>"
+                f"{save_btn_html}"
+                f"<div style='display:flex;align-items:center;gap:5px;'>"
+                f"<button type='button' id='anki-ai-lookup-dock-btn' class='anki-ai-btn anki-ai-btn-icon' "
+                f"style='height:26px;padding:3px 8px;font-size:11.5px;' onclick=\"pycmd('anki_ai_box:open_lookup_dock')\">"
+                f"{svg_dock} <span>{html.escape(tr('quick_btn_open_dock', ui_lang))}</span></button>"
+                f"<button type='button' id='anki-ai-lookup-clear-btn' class='anki-ai-btn anki-ai-btn-icon' "
+                f"style='height:26px;padding:3px 8px;font-size:11.5px;' onclick=\"pycmd('anki_ai_box:clear_lookup')\">"
+                f"{svg_trash} <span>{html.escape(tr('quick_btn_clear_chat', ui_lang))}</span></button>"
+                f"</div></div>"
+            )
+        else:
+            panel_body = (
+                f"<div style='font-size:11.5px;color:{p['muted_foreground']};margin-top:4px;padding:2px;'>"
+                f"{tr('quick_lookup_hint', ui_lang, deck=html.escape(target_deck), card_lang=html.escape(card_lang))}</div>"
+            )
+        extra_banner = f"<div style='margin-top:4px;'>{status_block}</div>" if status_block else ""
+        status_block = f"<div id='anki-ai-lookup-panel'>{panel_body}{extra_banner}</div>"
+    elif not status_block:
         is_zh_deck = any(
             kw in f"{target_deck} {nt_name}".lower()
             for kw in ("chinese", "tiếng trung", "tieng trung", "hsk", "mandarin", "pinyin", "hanzi", "中文", "汉语")
@@ -548,6 +612,42 @@ def build_deck_browser_box_html(
     border-color: {p['primary']};
     color: {p['primary']};
 }}
+.anki-ai-btn-chat-active {{
+    background-color: {p['primary']};
+    color: {p['on_primary']};
+    border-color: {p['primary']};
+}}
+.anki-ai-btn-chat-active:hover {{
+    background-color: {p['primary_hover']};
+    border-color: {p['primary_hover']};
+    color: {p['on_primary']};
+}}
+@keyframes ankiAiDotBlink {{
+    0%, 20% {{ opacity: 0.25; transform: scale(0.85); }}
+    50% {{ opacity: 1; transform: scale(1.15); }}
+    100% {{ opacity: 0.25; transform: scale(0.85); }}
+}}
+.anki-ai-thinking-dots {{
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    margin-left: 6px;
+    vertical-align: middle;
+}}
+.anki-ai-thinking-dots span {{
+    display: inline-block;
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background-color: {p['primary']};
+    animation: ankiAiDotBlink 1.2s infinite ease-in-out;
+}}
+.anki-ai-thinking-dots span:nth-child(2) {{
+    animation-delay: 0.2s;
+}}
+.anki-ai-thinking-dots span:nth-child(3) {{
+    animation-delay: 0.4s;
+}}
 @media (max-width: 640px) {{
     .anki-ai-slim-bar {{
         flex-wrap: wrap;
@@ -566,32 +666,37 @@ def build_deck_browser_box_html(
             {svg_sparkles} <span>AI</span>
         </span>
 
-        <select id="anki-ai-deck-sel" class="anki-ai-pro-select" style="max-width:125px;"
+        <select id="anki-ai-deck-sel" class="anki-ai-pro-select" style="max-width:112px;"
             title="{html.escape(tr('quick_deck_tip', ui_lang))}"
             onchange="pycmd('anki_ai_box:set_deck:' + this.value)">
             {''.join(deck_options)}
         </select>
 
-        <select id="anki-ai-prov-sel" class="anki-ai-pro-select" style="max-width:105px;"
+        <select id="anki-ai-prov-sel" class="anki-ai-pro-select" style="max-width:92px;"
             title="{html.escape(tr('quick_prov_tip', ui_lang))}"
             onchange="pycmd('anki_ai_box:set_provider:' + this.value)">
             {''.join(provider_options)}
         </select>
 
-        <select id="anki-ai-model-sel" class="anki-ai-pro-select" style="max-width:140px;"
+        <select id="anki-ai-model-sel" class="anki-ai-pro-select" style="max-width:120px;"
             title="{html.escape(tr('quick_model_tip', ui_lang))}"
             onchange="pycmd('anki_ai_box:set_model:' + this.value)">
             {''.join(model_options)}
         </select>
 
-        <input id="anki-ai-word-input" type="text" class="anki-ai-pro-input" style="flex:1;min-width:130px;"
-            placeholder="{html.escape(tr('quick_word_ph', ui_lang))}"
-            onkeydown="if(event.key==='Enter'){{event.preventDefault();ankiAiSubmitQuickBox('generate_and_add');}}" />
+        <input id="anki-ai-word-input" type="text" class="anki-ai-pro-input" style="flex:1;min-width:105px;"
+            placeholder="{html.escape(tr('quick_lookup_ph' if active_mode == 'lookup' else 'quick_word_ph', ui_lang))}"
+            onkeydown="if(event.key==='Enter'){{event.preventDefault();ankiAiSubmitQuickBox('{'lookup_chat' if active_mode == 'lookup' else 'generate_and_add'}');}}" />
 
         <button type="button" id="anki-ai-btn-add" class="anki-ai-btn anki-ai-btn-cta"
-            title="{html.escape(tr('quick_btn_add_one_tip', ui_lang))}"
-            onclick="ankiAiSubmitQuickBox('generate_and_add')">
-            {svg_bolt} <span>{html.escape(tr('quick_btn_add_one', ui_lang))}</span>
+            title="{html.escape(tr('quick_btn_ask_tip' if active_mode == 'lookup' else 'quick_btn_add_one_tip', ui_lang))}"
+            onclick="ankiAiSubmitQuickBox('{'lookup_chat' if active_mode == 'lookup' else 'generate_and_add'}')">
+            {svg_send if active_mode == 'lookup' else svg_bolt} <span>{html.escape(tr('quick_btn_ask' if active_mode == 'lookup' else 'quick_btn_add_one', ui_lang))}</span>
+        </button>
+
+        <button type="button" id="anki-ai-btn-chat" class="anki-ai-btn anki-ai-btn-icon {'anki-ai-btn-chat-active' if active_mode == 'lookup' else ''}"
+            onclick="ankiAiOpenChatBox()" title="{html.escape(tr('quick_btn_open_chat_box_tip', ui_lang))}">
+            {svg_chat}
         </button>
 
         <button type="button" class="anki-ai-btn anki-ai-btn-icon"
@@ -618,7 +723,11 @@ function ankiAiSubmitQuickBox(mode) {{
     var wordEl = document.getElementById('anki-ai-word-input');
     var statusEl = document.getElementById('anki-ai-box-status');
     var wordVal = wordEl ? wordEl.value.trim() : '';
-    var actualMode = wordVal ? mode : 'generate_one_new';
+    if (mode === 'lookup_chat' && !wordVal) {{
+        if (wordEl) wordEl.focus();
+        return;
+    }}
+    var actualMode = (mode === 'lookup_chat') ? 'lookup_chat' : (wordVal ? mode : 'generate_one_new');
     var payload = JSON.stringify({{
         mode: actualMode,
         provider: provEl ? provEl.value : '',
@@ -627,10 +736,48 @@ function ankiAiSubmitQuickBox(mode) {{
         word: wordVal
     }});
     if (statusEl) {{
-        var genTpl = {json.dumps(tr("quick_generating_bar", ui_lang, deck="__DECK__"))};
-        statusEl.innerHTML = "<div style='color:{p['primary']};font-weight:600;font-size:11.5px;margin-top:4px;'>" + genTpl.replace('__DECK__', (deckEl ? deckEl.value : '')) + "</div>";
+        var genTpl = (actualMode === 'lookup_chat')
+            ? {json.dumps(tr("quick_lookup_thinking", ui_lang, deck="__DECK__"))}
+            : {json.dumps(tr("quick_generating_bar", ui_lang, deck="__DECK__"))};
+        var msgTxt = genTpl.replace('__DECK__', (deckEl ? deckEl.value : '')).replace(/\\.{2,}$/, '');
+        statusEl.innerHTML = "<div style='color:{p['primary']};font-weight:600;font-size:11.5px;margin-top:4px;display:flex;align-items:center;'><span>" + msgTxt + "</span><span class='anki-ai-thinking-dots'><span></span><span></span><span></span></span></div>";
     }}
     pycmd('anki_ai_box:run:' + payload);
+}}
+function ankiAiOpenChatBox() {{
+    var wordEl = document.getElementById('anki-ai-word-input');
+    var deckEl = document.getElementById('anki-ai-deck-sel');
+    var modelEl = document.getElementById('anki-ai-model-sel');
+    var provEl = document.getElementById('anki-ai-prov-sel');
+    var wordVal = wordEl ? wordEl.value.trim() : '';
+    var payload = JSON.stringify({{
+        word: wordVal,
+        deck: deckEl ? deckEl.value : 'TOEIC',
+        provider: provEl ? provEl.value : '',
+        model: modelEl ? modelEl.value : ''
+    }});
+    if (wordEl && wordVal) wordEl.value = '';
+    pycmd('anki_ai_box:open_chat_box:' + payload);
+}}
+function ankiAiToggleLookupMode() {{
+    ankiAiOpenChatBox();
+}}
+function ankiAiSaveLookupToDeck() {{
+    var deckEl = document.getElementById('anki-ai-deck-sel');
+    var modelEl = document.getElementById('anki-ai-model-sel');
+    var provEl = document.getElementById('anki-ai-prov-sel');
+    var statusEl = document.getElementById('anki-ai-box-status');
+    var payload = JSON.stringify({{
+        deck: deckEl ? deckEl.value : 'TOEIC',
+        provider: provEl ? provEl.value : '',
+        model: modelEl ? modelEl.value : ''
+    }});
+    if (statusEl) {{
+        var genTpl = {json.dumps(tr("quick_generating_bar", ui_lang, deck="__DECK__"))};
+        var msgTxt = genTpl.replace('__DECK__', (deckEl ? deckEl.value : '')).replace(/\\.{2,}$/, '');
+        statusEl.innerHTML = "<div style='color:{p['primary']};font-weight:600;font-size:11.5px;margin-top:4px;display:flex;align-items:center;'><span>" + msgTxt + "</span><span class='anki-ai-thinking-dots'><span></span><span></span><span></span></span></div>";
+    }}
+    pycmd('anki_ai_box:save_lookup:' + payload);
 }}
 </script>
 """
@@ -639,8 +786,11 @@ function ankiAiSubmitQuickBox(mode) {{
 def _trigger_deck_browser_async_models(provider: str, notify: bool = False) -> None:
     """Fetch live models for `provider` in background QThread and refresh Deck Browser when done."""
     global _deck_browser_model_worker
-    if _deck_browser_model_worker is not None and _deck_browser_model_worker.isRunning():
-        return
+    try:
+        if _deck_browser_model_worker is not None and _deck_browser_model_worker.isRunning():
+            return
+    except RuntimeError:
+        _deck_browser_model_worker = None
 
     def _task() -> List[str]:
         return fetch_models_live_sync(provider, timeout=8)
@@ -695,9 +845,12 @@ def _run_deck_browser_ai_generation(payload_dict: Dict[str, Any]) -> None:
     global _deck_browser_worker, _last_deck_browser_status_html, _last_selected_deck_name
 
     ui_lang = get_ui_language()
-    if _deck_browser_worker is not None and _deck_browser_worker.isRunning():
-        tooltip(tr("quick_busy_tip", ui_lang))
-        return
+    try:
+        if _deck_browser_worker is not None and _deck_browser_worker.isRunning():
+            tooltip(tr("quick_busy_tip", ui_lang))
+            return
+    except RuntimeError:
+        _deck_browser_worker = None
 
     mode = str(payload_dict.get("mode") or "generate_and_add")
     provider = str(payload_dict.get("provider") or ConfigManager.get_provider()).strip()
@@ -706,6 +859,7 @@ def _run_deck_browser_ai_generation(payload_dict: Dict[str, Any]) -> None:
         model = ""
     deck_name = str(payload_dict.get("deck") or _last_selected_deck_name or "TOEIC").strip()
     word_input = str(payload_dict.get("word") or "").strip()
+    extra_instructions = str(payload_dict.get("extra_instructions") or "").strip()
 
     _last_selected_deck_name = deck_name
     ConfigManager.set_provider(provider)
@@ -756,6 +910,7 @@ def _run_deck_browser_ai_generation(payload_dict: Dict[str, Any]) -> None:
                 deck_name=deck_name,
                 sample_notes=sample_notes,
                 existing_words=existing_words,
+                extra_instructions=extra_instructions,
             )
 
         cards = card_gen.generate_cards_batch(
@@ -764,6 +919,7 @@ def _run_deck_browser_ai_generation(payload_dict: Dict[str, Any]) -> None:
             field_names=field_names,
             count=1,
             language=card_language,
+            extra_instructions=extra_instructions,
             provider=provider,
             model=resolved_model,
             deck_name=deck_name,
@@ -829,11 +985,137 @@ def _run_deck_browser_ai_generation(payload_dict: Dict[str, Any]) -> None:
     worker.start()
 
 
+def _run_deck_browser_lookup_chat(payload_dict: Dict[str, Any]) -> None:
+    """Run asynchronous multi-turn meaning lookup chat from the Deck Browser Pill Bar."""
+    global _deck_browser_chat_worker, _last_deck_browser_status_html, _last_selected_deck_name
+    global _deck_browser_chat_history, _deck_browser_last_term, _deck_browser_last_reply, _deck_browser_mode
+
+    ui_lang = get_ui_language()
+    try:
+        if _deck_browser_chat_worker is not None and _deck_browser_chat_worker.isRunning():
+            tooltip(tr("quick_busy_tip", ui_lang))
+            return
+    except RuntimeError:
+        _deck_browser_chat_worker = None
+
+    _deck_browser_mode = "lookup"
+    provider = str(payload_dict.get("provider") or ConfigManager.get_provider()).strip()
+    model = str(payload_dict.get("model") or ConfigManager.get_model(provider)).strip()
+    if is_legacy_fake_model(model):
+        model = ""
+    deck_name = str(payload_dict.get("deck") or _last_selected_deck_name or "TOEIC").strip()
+    query = str(payload_dict.get("word") or "").strip()
+    if not query:
+        return
+
+    _last_selected_deck_name = deck_name
+    _last_deck_browser_status_html = ""
+    ConfigManager.set_provider(provider)
+    if model:
+        ConfigManager.set_model(model, provider)
+
+    nt_name, field_names, _ = resolve_deck_notetype_and_fields(deck_name)
+    card_language = ConfigManager.get_card_language()
+    rules = get_default_card_rules_safe()
+
+    _deck_browser_chat_history.append({"role": "user", "content": query})
+    _deck_browser_chat_history = trim_chat_history(_deck_browser_chat_history)
+    messages_snapshot = [dict(m) for m in _deck_browser_chat_history]
+    system_prompt = build_meaning_lookup_system_prompt(
+        card_language=card_language,
+        deck_name=deck_name,
+        note_type_name=nt_name,
+        field_names=field_names,
+        query_text=query,
+        chinese_rules=rules,
+    )
+
+    ai_client = AIClient()
+
+    def _bg_task() -> str:
+        resolved_model = model
+        if not resolved_model:
+            live_models = fetch_models_live_sync(provider, timeout=8, ai_client=ai_client)
+            if live_models:
+                resolved_model = live_models[0]
+        return ai_client.chat_messages(
+            messages=messages_snapshot,
+            system_prompt=system_prompt,
+            json_mode=False,
+            provider=provider,
+            model=resolved_model,
+            timeout=45,
+        )
+
+    worker = AsyncTaskWorker(_bg_task, None)
+    register_bg_worker(worker)
+
+    def _on_success(reply_raw: str) -> None:
+        global _deck_browser_chat_history, _deck_browser_last_term, _deck_browser_last_reply, _last_deck_browser_status_html
+        visible_reply, tag_words = strip_lookup_metadata_tags(reply_raw)
+        _deck_browser_chat_history.append({"role": "assistant", "content": visible_reply})
+        _deck_browser_chat_history = trim_chat_history(_deck_browser_chat_history)
+        _deck_browser_last_reply = visible_reply
+        _deck_browser_last_term = (
+            tag_words[0]
+            if tag_words
+            else extract_lookup_headword(_deck_browser_chat_history, fallback_query=query)
+        )
+        _last_deck_browser_status_html = ""
+        if _quick_dock_instance is not None:
+            _quick_dock_instance.select_deck(deck_name)
+            _quick_dock_instance.load_chat_history(
+                _deck_browser_chat_history,
+                last_term=_deck_browser_last_term,
+                last_reply=_deck_browser_last_reply,
+            )
+        if mw is not None and getattr(mw, "deckBrowser", None) is not None:
+            mw.deckBrowser.refresh()
+
+    def _on_error(err_msg: str) -> None:
+        global _last_deck_browser_status_html, _deck_browser_chat_history
+        if _deck_browser_chat_history and _deck_browser_chat_history[-1].get("role") == "user":
+            _deck_browser_chat_history.pop()
+        p = get_palette()
+        cur_lang = get_ui_language()
+        _last_deck_browser_status_html = (
+            f"<div style='background:{p['destructive_bg']};border:1px solid {p['destructive']};"
+            f"color:{p['destructive']};border-radius:6px;padding:4px 8px;font-size:11.5px;margin-top:4px;'>"
+            f"<b>{html.escape(tr('quick_ai_err_prefix', cur_lang))}</b> {html.escape(str(err_msg)[:180])}</div>"
+        )
+        if mw is not None and getattr(mw, "deckBrowser", None) is not None:
+            try:
+                mw.deckBrowser.refresh()
+            except Exception:
+                pass
+
+    worker.succeeded.connect(_on_success)
+    worker.failed.connect(_on_error)
+    _deck_browser_chat_worker = worker
+    worker.start()
+
+
+def _run_deck_browser_save_lookup_card(payload_dict: Dict[str, Any]) -> None:
+    """Create and save a full rich flashcard from the latest Deck Browser meaning lookup."""
+    term = _deck_browser_last_term or extract_lookup_headword(_deck_browser_chat_history)
+    if not (term or _deck_browser_last_reply):
+        return
+    gen_payload = dict(payload_dict)
+    gen_payload["mode"] = "generate_and_add"
+    gen_payload["word"] = term or _deck_browser_last_reply[:80]
+    if _deck_browser_last_reply:
+        gen_payload["extra_instructions"] = (
+            f"Match the exact word sense and nuance explained in this lookup note:\n{_deck_browser_last_reply[:1000]}"
+        )
+    _run_deck_browser_ai_generation(gen_payload)
+
+
 def handle_deck_browser_js_message(
     handled: Tuple[bool, Any], message: str, context: Any
 ) -> Tuple[bool, Any]:
     """Hook for `gui_hooks.webview_did_receive_js_message` handling `anki_ai_box:*` commands."""
     global _last_selected_deck_name, _last_deck_browser_status_html
+    global _deck_browser_mode, _deck_browser_chat_history, _deck_browser_last_term, _deck_browser_last_reply
 
     if not isinstance(message, str) or not message.startswith("anki_ai_box:"):
         return handled
@@ -852,6 +1134,85 @@ def handle_deck_browser_js_message(
 
     if cmd_body == "toggle_dock":
         toggle_quick_dock(mw)
+        return (True, None)
+
+    if cmd_body.startswith("open_chat_box:"):
+        raw_json = cmd_body[len("open_chat_box:") :].strip()
+        try:
+            payload = json.loads(raw_json) if raw_json else {}
+        except Exception:
+            payload = {}
+        prov = str(payload.get("provider") or "").strip()
+        mod = str(payload.get("model") or "").strip()
+        if prov:
+            ConfigManager.set_provider(prov)
+        if mod and not is_legacy_fake_model(mod):
+            ConfigManager.set_model(mod, prov or None)
+        deck_val = str(payload.get("deck") or _last_selected_deck_name or "").strip()
+        if deck_val:
+            _last_selected_deck_name = deck_val
+        word_val = str(payload.get("word") or "").strip()
+        from .chat_dialog import open_chat_box
+
+        open_chat_box(mw, initial_query=word_val, deck_name=deck_val)
+        return (True, None)
+
+    if cmd_body == "open_lookup_dock":
+        dock = get_or_create_quick_dock(mw)
+        if dock is not None:
+            if _last_selected_deck_name:
+                dock.select_deck(_last_selected_deck_name)
+            dock.load_chat_history(
+                _deck_browser_chat_history,
+                last_term=_deck_browser_last_term,
+                last_reply=_deck_browser_last_reply,
+            )
+            dock.set_mode("lookup")
+            dock.show()
+            dock.raise_()
+        return (True, None)
+
+    if cmd_body.startswith("set_mode:"):
+        target_mode = cmd_body[len("set_mode:") :].strip().lower()
+        _deck_browser_mode = "lookup" if target_mode == "lookup" else "card"
+        _last_deck_browser_status_html = ""
+        if _quick_dock_instance is not None:
+            _quick_dock_instance.set_mode(_deck_browser_mode)
+        if mw is not None and getattr(mw, "deckBrowser", None) is not None:
+            mw.deckBrowser.refresh()
+        return (True, None)
+
+    if cmd_body.startswith("toggle_chat:"):
+        raw_json = cmd_body[len("toggle_chat:") :].strip()
+        try:
+            payload = json.loads(raw_json) if raw_json else {}
+        except Exception:
+            payload = {}
+        word_val = str(payload.get("word") or "").strip()
+        deck_val = str(payload.get("deck") or _last_selected_deck_name or "").strip()
+        from .chat_dialog import open_chat_box
+
+        open_chat_box(mw, initial_query=word_val, deck_name=deck_val)
+        return (True, None)
+
+    if cmd_body == "clear_lookup":
+        _deck_browser_chat_history = []
+        _deck_browser_last_term = ""
+        _deck_browser_last_reply = ""
+        _last_deck_browser_status_html = ""
+        if _quick_dock_instance is not None:
+            _quick_dock_instance.clear_lookup_chat()
+        if mw is not None and getattr(mw, "deckBrowser", None) is not None:
+            mw.deckBrowser.refresh()
+        return (True, None)
+
+    if cmd_body.startswith("save_lookup:"):
+        raw_json = cmd_body[len("save_lookup:") :].strip()
+        try:
+            payload = json.loads(raw_json) if raw_json else {}
+        except Exception:
+            payload = {}
+        _run_deck_browser_save_lookup_card(payload)
         return (True, None)
 
     if cmd_body.startswith("set_provider:"):
@@ -894,7 +1255,10 @@ def handle_deck_browser_js_message(
             payload = json.loads(raw_json) if raw_json else {}
         except Exception:
             payload = {"mode": "generate_and_add", "word": raw_json}
-        _run_deck_browser_ai_generation(payload)
+        if str(payload.get("mode") or "") == "lookup_chat":
+            _run_deck_browser_lookup_chat(payload)
+        else:
+            _run_deck_browser_ai_generation(payload)
         return (True, None)
 
     return (True, None)
@@ -958,6 +1322,7 @@ class AIQuickDockWidget(QDockWidget):
         self._bg_workers: List[QThread] = []
         self._model_fetch_seq: int = 0
         self._is_closing: bool = False
+        self._mode: str = "card"
         self._current_deck_name: str = "TOEIC"
         self._current_notetype_name: str = "Basic"
         self._current_fields: List[str] = ["Front", "Back"]
@@ -969,9 +1334,17 @@ class AIQuickDockWidget(QDockWidget):
         self.sync_from_config()
         self.reload_decks()
 
+    def showEvent(self, event: Any) -> None:
+        self._is_closing = False
+        if hasattr(self, "chat_pane") and self.chat_pane is not None:
+            self.chat_pane.prepare_for_reopen()
+        super().showEvent(event)
+
     def closeEvent(self, event: Any) -> None:
-        self._is_closing = True
         self._model_fetch_seq += 1
+        if hasattr(self, "chat_pane") and self.chat_pane is not None:
+            self.chat_pane.stop_lookup()
+            self.chat_pane.cancel_card_generation()
         super().closeEvent(event)
 
     @staticmethod
@@ -1087,6 +1460,48 @@ class AIQuickDockWidget(QDockWidget):
 
         root.addWidget(ctrl_frame)
 
+        # Compact 2-Mode Switcher: Create Card (index 0, default) | Ask Meaning (index 1)
+        self.mode_switch_frame = QFrame()
+        self.mode_switch_frame.setObjectName("dockModeSwitch")
+        mode_row = QHBoxLayout(self.mode_switch_frame)
+        mode_row.setContentsMargins(0, 0, 0, 0)
+        mode_row.setSpacing(6)
+
+        self.mode_group = QButtonGroup(self)
+        self.mode_group.setExclusive(True)
+
+        self.mode_card_btn = QPushButton(qt_escape_amp(tr("dock_mode_card", self._ui_lang)))
+        self.mode_card_btn.setObjectName("modeTabBtn")
+        self.mode_card_btn.setCheckable(True)
+        self.mode_card_btn.setChecked(True)
+        self.mode_card_btn.setMinimumHeight(28)
+        self.mode_card_btn.setIcon(get_svg_icon("bolt", p["on_primary"], 13))
+        self.mode_card_btn.clicked.connect(lambda: self.set_mode("card"))
+        self.mode_group.addButton(self.mode_card_btn)
+        mode_row.addWidget(self.mode_card_btn, 1)
+
+        self.mode_lookup_btn = QPushButton(qt_escape_amp(tr("dock_mode_lookup", self._ui_lang)))
+        self.mode_lookup_btn.setObjectName("modeTabBtn")
+        self.mode_lookup_btn.setCheckable(True)
+        self.mode_lookup_btn.setChecked(False)
+        self.mode_lookup_btn.setMinimumHeight(28)
+        self.mode_lookup_btn.setIcon(get_svg_icon("message", p["muted_foreground"], 13))
+        self.mode_lookup_btn.clicked.connect(lambda: self.set_mode("lookup"))
+        self.mode_group.addButton(self.mode_lookup_btn)
+        mode_row.addWidget(self.mode_lookup_btn, 1)
+
+        root.addWidget(self.mode_switch_frame)
+
+        self.mode_stack = QStackedWidget()
+        self.mode_stack.setObjectName("dockModeStack")
+
+        # Page 0: Card Creation Mode (default)
+        self.card_mode_page = QWidget()
+        self.card_mode_page.setObjectName("dockCardPage")
+        card_page_layout = QVBoxLayout(self.card_mode_page)
+        card_page_layout.setContentsMargins(0, 0, 0, 0)
+        card_page_layout.setSpacing(6)
+
         # 1-Click Input & Action Row
         self.word_input = QLineEdit()
         self.word_input.setMinimumHeight(28)
@@ -1094,7 +1509,7 @@ class AIQuickDockWidget(QDockWidget):
         self.word_input.returnPressed.connect(
             lambda: self.generate_card_for_current_deck(auto_save=True)
         )
-        root.addWidget(self.word_input)
+        card_page_layout.addWidget(self.word_input)
 
         act_row = QHBoxLayout()
         act_row.setSpacing(6)
@@ -1119,7 +1534,7 @@ class AIQuickDockWidget(QDockWidget):
         # Alias kept for test compatibility
         self.gen_new_word_btn = self.gen_and_save_btn
 
-        root.addLayout(act_row)
+        card_page_layout.addLayout(act_row)
 
         # Compact Scrollable Field Preview
         self.fields_scroll = QScrollArea()
@@ -1135,7 +1550,7 @@ class AIQuickDockWidget(QDockWidget):
         self.fields_form_layout.setContentsMargins(2, 2, 2, 2)
         self.fields_form_layout.setSpacing(4)
         self.fields_scroll.setWidget(self.fields_form_host)
-        root.addWidget(self.fields_scroll, 1)
+        card_page_layout.addWidget(self.fields_scroll, 1)
 
         save_row = QHBoxLayout()
         save_row.setSpacing(6)
@@ -1153,7 +1568,38 @@ class AIQuickDockWidget(QDockWidget):
         self.open_studio_btn.clicked.connect(lambda: open_studio_dialog(mw))
         save_row.addWidget(self.open_studio_btn)
 
-        root.addLayout(save_row)
+        card_page_layout.addLayout(save_row)
+        self.mode_stack.addWidget(self.card_mode_page)
+
+        # Page 1: Meaning Lookup Chat Mode
+        self.lookup_mode_page = QWidget()
+        self.lookup_mode_page.setObjectName("dockLookupPage")
+        lookup_page_layout = QVBoxLayout(self.lookup_mode_page)
+        lookup_page_layout.setContentsMargins(0, 0, 0, 0)
+        lookup_page_layout.setSpacing(6)
+
+        self.chat_pane = MeaningChatPane(
+            ai_client=self.ai_client,
+            config_mgr=self.config_mgr,
+            bg_workers=self._bg_workers,
+            get_context_fn=self._get_chat_context,
+            on_save_card_fn=self._on_save_card_from_chat,
+            on_status_fn=self.set_banner,
+            allow_draft=True,
+            parent=self.lookup_mode_page,
+        )
+        lookup_page_layout.addWidget(self.chat_pane, 1)
+        self.mode_stack.addWidget(self.lookup_mode_page)
+        self.mode_stack.setCurrentIndex(0)
+
+        # Attribute aliases for direct inspection/testability
+        self.chat_history_view = self.chat_pane.chat_history_view
+        self.chat_input = self.chat_pane.chat_input
+        self.chat_send_btn = self.chat_pane.chat_send_btn
+        self.chat_save_card_btn = self.chat_pane.chat_save_card_btn
+        self.chat_clear_btn = self.chat_pane.chat_clear_btn
+
+        root.addWidget(self.mode_stack, 1)
 
         self.setWidget(container)
         apply_pointing_hand_cursors(self)
@@ -1199,6 +1645,11 @@ class AIQuickDockWidget(QDockWidget):
         self.gen_draft_btn.setText(qt_escape_amp(tr("dock_btn_draft", code)))
         self.save_card_btn.setText(qt_escape_amp(tr("dock_btn_save", code)))
         self.open_studio_btn.setText(qt_escape_amp(tr("dock_btn_studio", code)))
+        self.mode_card_btn.setText(qt_escape_amp(tr("dock_mode_card", code)))
+        self.mode_lookup_btn.setText(qt_escape_amp(tr("dock_mode_lookup", code)))
+        self._sync_mode_button_icons()
+        if hasattr(self, "chat_pane") and self.chat_pane is not None:
+            self.chat_pane.retranslate_ui(code)
 
         cur_prov = str(self.provider_combo.currentData() or ConfigManager.get_provider())
         self.provider_combo.blockSignals(True)
@@ -1221,6 +1672,86 @@ class AIQuickDockWidget(QDockWidget):
             )
         )
 
+    def _sync_mode_button_icons(self) -> None:
+        p = get_palette()
+        is_lookup = self._mode == "lookup"
+        self.mode_card_btn.setIcon(
+            get_svg_icon("bolt", p["muted_foreground"] if is_lookup else p["on_primary"], 13)
+        )
+        self.mode_lookup_btn.setIcon(
+            get_svg_icon("message", p["on_primary"] if is_lookup else p["muted_foreground"], 13)
+        )
+
+    def set_mode(self, mode: str) -> None:
+        target = "lookup" if str(mode or "").strip().lower() == "lookup" else "card"
+        self._mode = target
+        if target == "lookup":
+            self.mode_lookup_btn.setChecked(True)
+            self.mode_stack.setCurrentIndex(1)
+            if self.word_input.text().strip() and not self.chat_pane.chat_input.text().strip():
+                self.chat_pane.chat_input.setText(self.word_input.text().strip())
+            self.chat_pane.refresh_context_badges()
+            self.chat_pane.chat_input.setFocus()
+        else:
+            self.mode_card_btn.setChecked(True)
+            self.mode_stack.setCurrentIndex(0)
+            if self.chat_pane._last_lookup_term and not self.word_input.text().strip():
+                self.word_input.setText(self.chat_pane._last_lookup_term)
+        self._sync_mode_button_icons()
+
+    def _get_chat_context(self) -> Tuple[str, str, List[str], List[str], str, str, str]:
+        provider = str(self.provider_combo.currentData() or ConfigManager.get_provider()).strip()
+        model = self.model_combo.currentText().strip() or ConfigManager.get_model(provider)
+        if is_legacy_fake_model(model):
+            model = ""
+        card_lang = (
+            self.config_mgr.get_card_language()
+            if hasattr(self.config_mgr, "get_card_language")
+            else ConfigManager.get_card_language()
+        )
+        existing_words = list(self._current_deck_context.get("existing_words") or [])
+        return (
+            self._current_deck_name or "TOEIC",
+            self._current_notetype_name or "Basic",
+            list(self._current_fields or ["Front", "Back"]),
+            existing_words,
+            provider,
+            model,
+            card_lang,
+        )
+
+    def send_lookup_message(self, query: Optional[str] = None) -> None:
+        if self._mode != "lookup":
+            self.set_mode("lookup")
+        if query is not None:
+            self.chat_pane.submit_query(query)
+        else:
+            self.chat_pane.send_message()
+
+    def clear_lookup_chat(self) -> None:
+        self.chat_pane.clear_chat()
+
+    def load_chat_history(
+        self,
+        history: List[Dict[str, str]],
+        last_term: str = "",
+        last_reply: str = "",
+    ) -> None:
+        self.chat_pane.load_history(history, last_term=last_term, last_reply=last_reply)
+
+    def _on_save_card_from_chat(self, term: str, context_note: str, auto_save: bool) -> None:
+        extra = (
+            f"Match the exact word sense and nuance explained in this lookup note:\n{context_note}"
+            if context_note
+            else ""
+        )
+        self.generate_card_for_current_deck(
+            word_or_prompt=term or context_note[:80],
+            auto_save=auto_save,
+            extra_instructions=extra,
+            switch_to_card_on_draft=not auto_save,
+        )
+
     def sync_from_config(self) -> None:
         self._ui_lang = get_ui_language(self.config_mgr)
         self.retranslate_ui(self._ui_lang)
@@ -1237,6 +1768,8 @@ class AIQuickDockWidget(QDockWidget):
         self.provider_combo.blockSignals(False)
 
         self._populate_models(provider, preferred_model=model, trigger_live=False)
+        if hasattr(self, "chat_pane") and self.chat_pane is not None:
+            self.chat_pane.refresh_context_badges()
 
     def _populate_models(
         self, provider: str, preferred_model: str = "", trigger_live: bool = False
@@ -1431,6 +1964,8 @@ class AIQuickDockWidget(QDockWidget):
             )
         )
         self._rebuild_field_editors(field_names)
+        if hasattr(self, "chat_pane") and self.chat_pane is not None:
+            self.chat_pane.refresh_context_badges()
 
     def _rebuild_field_editors(
         self, field_names: List[str], values: Optional[Dict[str, str]] = None
@@ -1481,10 +2016,17 @@ class AIQuickDockWidget(QDockWidget):
         return result
 
     def generate_card_for_current_deck(
-        self, word_or_prompt: Optional[str] = None, auto_save: bool = True
+        self,
+        word_or_prompt: Optional[str] = None,
+        auto_save: bool = True,
+        extra_instructions: str = "",
+        switch_to_card_on_draft: bool = False,
     ) -> None:
-        if self._active_worker is not None and self._active_worker.isRunning():
-            return
+        try:
+            if self._active_worker is not None and self._active_worker.isRunning():
+                return
+        except RuntimeError:
+            self._active_worker = None
 
         self._persist_provider_and_model()
         provider = ConfigManager.get_provider()
@@ -1508,6 +2050,8 @@ class AIQuickDockWidget(QDockWidget):
 
         self.gen_and_save_btn.setEnabled(False)
         self.gen_draft_btn.setEnabled(False)
+        if hasattr(self, "chat_pane") and self.chat_pane is not None:
+            self.chat_pane.set_saving_busy(True)
         target_disp = model or get_provider_display_name(provider, self._ui_lang, short=True)
         self.set_banner(
             tr("dock_generating_status", self._ui_lang, target=target_disp),
@@ -1549,6 +2093,7 @@ class AIQuickDockWidget(QDockWidget):
                     deck_name=deck_name,
                     sample_notes=sample_notes,
                     existing_words=existing_words,
+                    extra_instructions=extra_instructions,
                 )
 
             prompt = (
@@ -1562,6 +2107,7 @@ class AIQuickDockWidget(QDockWidget):
                 field_names=field_names,
                 count=1,
                 language=card_language,
+                extra_instructions=extra_instructions,
                 provider=provider,
                 model=resolved_model,
                 deck_name=deck_name,
@@ -1583,6 +2129,8 @@ class AIQuickDockWidget(QDockWidget):
             try:
                 dock.gen_and_save_btn.setEnabled(True)
                 dock.gen_draft_btn.setEnabled(True)
+                if hasattr(dock, "chat_pane") and dock.chat_pane is not None:
+                    dock.chat_pane.set_saving_busy(False)
                 dock.populate_generated_card(card, field_names)
                 hw = (
                     card.get("Hanzi")
@@ -1594,6 +2142,8 @@ class AIQuickDockWidget(QDockWidget):
                 if auto_save:
                     dock.save_current_card_to_deck()
                 else:
+                    if switch_to_card_on_draft:
+                        dock.set_mode("card")
                     dock.set_banner(
                         tr("dock_draft_ready", dock._ui_lang, hw=hw), is_error=False
                     )
@@ -1607,6 +2157,8 @@ class AIQuickDockWidget(QDockWidget):
             try:
                 dock.gen_and_save_btn.setEnabled(True)
                 dock.gen_draft_btn.setEnabled(True)
+                if hasattr(dock, "chat_pane") and dock.chat_pane is not None:
+                    dock.chat_pane.set_saving_busy(False)
                 dock.set_banner(tr("dock_err_banner", dock._ui_lang, err=err_msg[:150]), is_error=True)
             except RuntimeError:
                 pass

@@ -31,6 +31,7 @@
   "api_key": "",
   "antigravity_client_id": "",
   "antigravity_client_secret": "",
+  "antigravity_oauth_broker_url": "",
   "codex_client_id": "",
   "codex_base_url": "http://localhost:50298/v1",
   "ui_language": "en",

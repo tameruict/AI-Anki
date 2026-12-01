@@ -505,10 +505,22 @@ def set_default_card_rules_safe(rules: Dict[str, Any], config_mgr: Any = None) -
     return clean
 
 
+def is_worker_running(worker: Optional[QThread]) -> bool:
+    """Safely check if a QThread worker is currently running, returning False if C++ object was deleted."""
+    if worker is None:
+        return False
+    try:
+        return bool(worker.isRunning())
+    except RuntimeError:
+        return False
+
+
 def register_bg_worker(worker: QThread, owner_list: Optional[List[QThread]] = None) -> QThread:
     """
     Track `worker` in both `owner_list` and `_GLOBAL_BG_WORKERS` until `finished`
     so PyQt6 never aborts with `QThread: Destroyed while thread is still running`.
+    Do not call `worker.deleteLater()` here, as callers may still hold Python attribute
+    references (e.g. `self._active_worker`) and check `worker.isRunning()`.
     """
     if owner_list is not None and worker not in owner_list:
         owner_list.append(worker)
@@ -526,10 +538,6 @@ def register_bg_worker(worker: QThread, owner_list: Optional[List[QThread]] = No
                 _GLOBAL_BG_WORKERS.remove(worker)
             except ValueError:
                 pass
-        try:
-            worker.deleteLater()
-        except Exception:
-            pass
 
     try:
         worker.finished.connect(_cleanup)
@@ -661,6 +669,24 @@ def build_pro_max_dialog_qss(tokens: Optional[Dict[str, str]] = None) -> str:
         QPushButton#destructiveBtn:hover {{
             background-color: {t.get('destructive_bg', '#FEF2F2')};
         }}
+        QPushButton#modeTabBtn {{
+            background-color: {t.get('card_alt', t['muted'])};
+            color: {t['muted_foreground']};
+            border: 1px solid {t['border']};
+            border-radius: 6px;
+            padding: 4px 12px;
+            font-weight: 600;
+        }}
+        QPushButton#modeTabBtn:hover {{
+            color: {t['foreground']};
+            border-color: {t['primary']};
+        }}
+        QPushButton#modeTabBtn:checked {{
+            background-color: {t['primary']};
+            color: {t.get('on_primary', '#FFFFFF')};
+            border: 1.5px solid {t['primary']};
+            font-weight: 700;
+        }}
         QPushButton#ctaBtn:disabled, QPushButton#generateBtn:disabled, QPushButton#primaryBtn:disabled,
         QPushButton#tealPrimaryBtn:disabled, QPushButton#importBtn:disabled, QPushButton#successBtn:disabled,
         QPushButton#destructiveBtn:disabled {{
@@ -668,7 +694,7 @@ def build_pro_max_dialog_qss(tokens: Optional[Dict[str, str]] = None) -> str:
             color: {t['muted_foreground']};
             border-color: {t['input_border']};
         }}
-        QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox, QPlainTextEdit, QListWidget, QTableWidget {{
+        QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox, QPlainTextEdit, QTextEdit, QTextBrowser, QListWidget, QTableWidget {{
             background-color: {t['card']};
             color: {t['card_foreground']};
             border: 1px solid {t['border']};
@@ -682,7 +708,7 @@ def build_pro_max_dialog_qss(tokens: Optional[Dict[str, str]] = None) -> str:
             margin: 0px;
             min-height: 0px;
         }}
-        QLineEdit:focus, QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus, QPlainTextEdit:focus, QListWidget:focus, QTableWidget:focus {{
+        QLineEdit:focus, QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus, QPlainTextEdit:focus, QTextEdit:focus, QTextBrowser:focus, QListWidget:focus, QTableWidget:focus {{
             border: 2px solid {t['ring']};
         }}
         QComboBox QAbstractItemView {{
@@ -716,6 +742,12 @@ class AsyncTaskWorker(QThread):
         super().__init__(None)
         self._fn = fn
         self.was_interrupted: bool = False
+
+    def isRunning(self) -> bool:  # type: ignore[override]
+        try:
+            return bool(super().isRunning())
+        except RuntimeError:
+            return False
 
     def run(self) -> None:
         try:
@@ -1079,8 +1111,57 @@ class SettingsDialog(QDialog):
         self.ag_logout_btn.clicked.connect(self._on_logout_antigravity)
         btn_row.addWidget(self.ag_logout_btn)
 
+        self.ag_creds_toggle_btn = QPushButton(qt_escape_amp(tr("oauth_creds_btn", self._ui_lang)))
+        self.ag_creds_toggle_btn.setMinimumHeight(30)
+        self.ag_creds_toggle_btn.setIcon(get_svg_icon("key", t["primary"], 14))
+        self.ag_creds_toggle_btn.setCheckable(True)
+        self.ag_creds_toggle_btn.toggled.connect(self._on_toggle_ag_creds)
+        btn_row.addWidget(self.ag_creds_toggle_btn)
+
         btn_row.addStretch(1)
         layout.addLayout(btn_row)
+
+        # Collapsible OAuth Client ID / Secret Configuration Card
+        self.ag_creds_frame = QFrame()
+        self.ag_creds_frame.setObjectName("oauthLinkCard")
+        self.ag_creds_frame.setSizePolicy(
+            QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed
+        )
+        ag_creds_grid = QGridLayout(self.ag_creds_frame)
+        ag_creds_grid.setContentsMargins(10, 8, 10, 8)
+        ag_creds_grid.setSpacing(6)
+        ag_creds_grid.setColumnStretch(1, 1)
+
+        self.ag_client_id_label = QLabel(tr("ag_client_id_label", self._ui_lang))
+        ag_creds_grid.addWidget(self.ag_client_id_label, 0, 0)
+        self.ag_client_id_edit = QLineEdit()
+        self.ag_client_id_edit.setMinimumHeight(28)
+        self.ag_client_id_edit.setPlaceholderText(tr("ag_client_id_ph", self._ui_lang))
+        ag_creds_grid.addWidget(self.ag_client_id_edit, 0, 1, 1, 2)
+
+        self.ag_client_secret_label = QLabel(tr("ag_client_secret_label", self._ui_lang))
+        ag_creds_grid.addWidget(self.ag_client_secret_label, 1, 0)
+        self.ag_client_secret_edit = QLineEdit()
+        self.ag_client_secret_edit.setMinimumHeight(28)
+        self.ag_client_secret_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self.ag_client_secret_edit.setPlaceholderText(tr("ag_client_secret_ph", self._ui_lang))
+        ag_creds_grid.addWidget(self.ag_client_secret_edit, 1, 1)
+
+        self.ag_toggle_secret_btn = QPushButton(qt_escape_amp(tr("show_btn", self._ui_lang)))
+        self.ag_toggle_secret_btn.setMinimumHeight(28)
+        self.ag_toggle_secret_btn.setCheckable(True)
+        self.ag_toggle_secret_btn.toggled.connect(self._on_toggle_ag_secret_visibility)
+        ag_creds_grid.addWidget(self.ag_toggle_secret_btn, 1, 2)
+
+        self.ag_broker_url_label = QLabel(tr("ag_broker_url_label", self._ui_lang))
+        ag_creds_grid.addWidget(self.ag_broker_url_label, 2, 0)
+        self.ag_broker_url_edit = QLineEdit()
+        self.ag_broker_url_edit.setMinimumHeight(28)
+        self.ag_broker_url_edit.setPlaceholderText(tr("ag_broker_url_ph", self._ui_lang))
+        ag_creds_grid.addWidget(self.ag_broker_url_edit, 2, 1, 1, 2)
+
+        self.ag_creds_frame.setVisible(False)
+        layout.addWidget(self.ag_creds_frame)
 
         # Collapsible Copy-Paste OAuth Login Link Card (hidden until clicked)
         self.ag_oauth_link_frame = QFrame()
@@ -1191,8 +1272,36 @@ class SettingsDialog(QDialog):
         self.codex_logout_btn.clicked.connect(self._on_logout_codex)
         btn_row.addWidget(self.codex_logout_btn)
 
+        self.codex_creds_toggle_btn = QPushButton(qt_escape_amp(tr("oauth_creds_btn", self._ui_lang)))
+        self.codex_creds_toggle_btn.setMinimumHeight(30)
+        self.codex_creds_toggle_btn.setIcon(get_svg_icon("key", t["primary"], 14))
+        self.codex_creds_toggle_btn.setCheckable(True)
+        self.codex_creds_toggle_btn.toggled.connect(self._on_toggle_codex_creds)
+        btn_row.addWidget(self.codex_creds_toggle_btn)
+
         btn_row.addStretch(1)
         layout.addLayout(btn_row)
+
+        # Collapsible Codex OAuth Client ID Configuration Card
+        self.codex_creds_frame = QFrame()
+        self.codex_creds_frame.setObjectName("oauthLinkCard")
+        self.codex_creds_frame.setSizePolicy(
+            QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed
+        )
+        cx_creds_grid = QGridLayout(self.codex_creds_frame)
+        cx_creds_grid.setContentsMargins(10, 8, 10, 8)
+        cx_creds_grid.setSpacing(6)
+        cx_creds_grid.setColumnStretch(1, 1)
+
+        self.codex_client_id_label = QLabel(tr("codex_client_id_label", self._ui_lang))
+        cx_creds_grid.addWidget(self.codex_client_id_label, 0, 0)
+        self.codex_client_id_edit = QLineEdit()
+        self.codex_client_id_edit.setMinimumHeight(28)
+        self.codex_client_id_edit.setPlaceholderText(tr("codex_client_id_ph", self._ui_lang))
+        cx_creds_grid.addWidget(self.codex_client_id_edit, 0, 1)
+
+        self.codex_creds_frame.setVisible(False)
+        layout.addWidget(self.codex_creds_frame)
 
         # Collapsible Copy-Paste OAuth Login Link Card (hidden until clicked)
         self.codex_oauth_link_frame = QFrame()
@@ -1350,6 +1459,22 @@ class SettingsDialog(QDialog):
             self.api_key_edit.setEchoMode(QLineEdit.EchoMode.Password)
             self.toggle_key_btn.setText(tr("show_btn", self._ui_lang))
 
+    def _on_toggle_ag_creds(self, checked: bool) -> None:
+        self.ag_creds_frame.setVisible(bool(checked))
+        self._sync_dialog_geometry()
+
+    def _on_toggle_codex_creds(self, checked: bool) -> None:
+        self.codex_creds_frame.setVisible(bool(checked))
+        self._sync_dialog_geometry()
+
+    def _on_toggle_ag_secret_visibility(self, checked: bool) -> None:
+        if checked:
+            self.ag_client_secret_edit.setEchoMode(QLineEdit.EchoMode.Normal)
+            self.ag_toggle_secret_btn.setText(tr("hide_btn", self._ui_lang))
+        else:
+            self.ag_client_secret_edit.setEchoMode(QLineEdit.EchoMode.Password)
+            self.ag_toggle_secret_btn.setText(tr("show_btn", self._ui_lang))
+
     def _current_provider_key(self) -> str:
         return str(self.provider_combo.currentData() or "antigravity_oauth")
 
@@ -1407,6 +1532,25 @@ class SettingsDialog(QDialog):
         self.api_key_edit.blockSignals(True)
         self.api_key_edit.setText(str(api_key))
         self.api_key_edit.blockSignals(False)
+
+        self.ag_client_id_edit.blockSignals(True)
+        self.ag_client_id_edit.setText(str(cfg.get("antigravity_client_id") or ""))
+        self.ag_client_id_edit.blockSignals(False)
+
+        ag_secret_val = str(cfg.get("antigravity_client_secret") or "").strip()
+        if ag_secret_val.lower().startswith(("http://", "https://")) or "code=" in ag_secret_val:
+            ag_secret_val = ""
+        self.ag_client_secret_edit.blockSignals(True)
+        self.ag_client_secret_edit.setText(ag_secret_val)
+        self.ag_client_secret_edit.blockSignals(False)
+
+        self.ag_broker_url_edit.blockSignals(True)
+        self.ag_broker_url_edit.setText(str(cfg.get("antigravity_oauth_broker_url") or ""))
+        self.ag_broker_url_edit.blockSignals(False)
+
+        self.codex_client_id_edit.blockSignals(True)
+        self.codex_client_id_edit.setText(str(cfg.get("codex_client_id") or ""))
+        self.codex_client_id_edit.blockSignals(False)
 
         lang = cfg.get("language") or cfg.get("default_language") or "English"
         self.lang_combo.setCurrentText(str(lang))
@@ -1581,6 +1725,15 @@ class SettingsDialog(QDialog):
         self.ag_login_btn.setText(qt_escape_amp(tr("oauth_login_btn", code)))
         self.ag_login_btn.setToolTip(tr("ag_login_tip", code))
         self.ag_logout_btn.setText(qt_escape_amp(tr("oauth_logout_btn", code)))
+        self.ag_creds_toggle_btn.setText(qt_escape_amp(tr("oauth_creds_btn", code)))
+        self.ag_client_id_label.setText(tr("ag_client_id_label", code))
+        self.ag_client_id_edit.setPlaceholderText(tr("ag_client_id_ph", code))
+        self.ag_client_secret_label.setText(tr("ag_client_secret_label", code))
+        self.ag_client_secret_edit.setPlaceholderText(tr("ag_client_secret_ph", code))
+        ag_sec_key = "hide_btn" if self.ag_toggle_secret_btn.isChecked() else "show_btn"
+        self.ag_toggle_secret_btn.setText(qt_escape_amp(tr(ag_sec_key, code)))
+        self.ag_broker_url_label.setText(tr("ag_broker_url_label", code))
+        self.ag_broker_url_edit.setPlaceholderText(tr("ag_broker_url_ph", code))
         self.ag_link_title_label.setText(tr("oauth_link_title", code))
         self.ag_oauth_url_edit.setPlaceholderText(tr("ag_oauth_url_ph", code))
         self.ag_copy_url_btn.setText(qt_escape_amp(tr("copy_link_btn", code)))
@@ -1593,6 +1746,9 @@ class SettingsDialog(QDialog):
         self.codex_login_btn.setText(qt_escape_amp(tr("oauth_login_btn", code)))
         self.codex_login_btn.setToolTip(tr("codex_login_tip", code))
         self.codex_logout_btn.setText(qt_escape_amp(tr("oauth_logout_btn", code)))
+        self.codex_creds_toggle_btn.setText(qt_escape_amp(tr("oauth_creds_btn", code)))
+        self.codex_client_id_label.setText(tr("codex_client_id_label", code))
+        self.codex_client_id_edit.setPlaceholderText(tr("codex_client_id_ph", code))
         self.codex_link_title_label.setText(tr("oauth_link_title", code))
         self.codex_oauth_url_edit.setPlaceholderText(tr("codex_oauth_url_ph", code))
         self.codex_copy_url_btn.setText(qt_escape_amp(tr("copy_link_btn", code)))
@@ -1691,6 +1847,25 @@ class SettingsDialog(QDialog):
         self.hide_error_banner()
         frame, url_edit, paste_edit, _login_btn = self._oauth_ui_widgets(provider)
 
+        # Persist non-empty OAuth Client ID / Secret typed into the UI before creating the session
+        cred_updates: Dict[str, Any] = {}
+        if provider == "antigravity_oauth":
+            ag_id = self.ag_client_id_edit.text().strip()
+            ag_sec = self.ag_client_secret_edit.text().strip()
+            ag_broker = self.ag_broker_url_edit.text().strip().rstrip("/")
+            if ag_id:
+                cred_updates["antigravity_client_id"] = ag_id
+            if ag_sec:
+                cred_updates["antigravity_client_secret"] = ag_sec
+            if ag_broker:
+                cred_updates["antigravity_oauth_broker_url"] = ag_broker
+        else:
+            cx_id = self.codex_client_id_edit.text().strip()
+            if cx_id:
+                cred_updates["codex_client_id"] = cx_id
+        if cred_updates:
+            self._save_config_dict(cred_updates)
+
         # 2. Prepare PKCE OAuth login session (<10ms, does NOT open browser!)
         try:
             if hasattr(self.oauth_mgr, "prepare_oauth_login_session"):
@@ -1699,13 +1874,32 @@ class SettingsDialog(QDialog):
                 raise RuntimeError(tr("oauth_no_prepare", self._ui_lang))
         except Exception as exc:
             prov_disp = get_provider_display_name(provider, self._ui_lang, short=True)
-            self.show_error_banner(tr("oauth_link_create_err", self._ui_lang, provider=prov_disp, err=exc))
+            focus_widget: Optional[QWidget] = None
+            err_lower = str(exc).lower()
+            if provider == "antigravity_oauth" and "credentials" in err_lower:
+                self.ag_creds_toggle_btn.setChecked(True)
+                focus_widget = (
+                    self.ag_client_id_edit
+                    if not self.ag_client_id_edit.text().strip()
+                    else self.ag_client_secret_edit
+                )
+            elif provider == "codex_oauth" and "client id" in err_lower:
+                self.codex_creds_toggle_btn.setChecked(True)
+                focus_widget = self.codex_client_id_edit
+            self.show_error_banner(
+                tr("oauth_link_create_err", self._ui_lang, provider=prov_disp, err=exc),
+                focus_widget=focus_widget,
+            )
             return
 
         self._oauth_sessions[provider] = session
         auth_url = str(getattr(session, "auth_url", "") or "")
 
-        # 3. Display OAuth Login Link Card for Copy & Paste
+        # 3. Display OAuth Login Link Card for Copy & Paste (collapse credentials box to prevent paste mix-ups)
+        if provider == "antigravity_oauth":
+            self.ag_creds_toggle_btn.setChecked(False)
+        else:
+            self.codex_creds_toggle_btn.setChecked(False)
         paste_edit.clear()
         frame.setVisible(True)
         url_edit.setText(auth_url)
@@ -1798,7 +1992,17 @@ class SettingsDialog(QDialog):
                 short_err = err.splitlines()[0][:100]
                 prov_disp = get_provider_display_name(provider, dlg._ui_lang, short=True)
                 dlg.status_label.setText(tr("oauth_fail_status", dlg._ui_lang, err=short_err))
-                dlg.show_error_banner(tr("oauth_fail_banner", dlg._ui_lang, provider=prov_disp, err=err[:200]))
+                focus_widget: Optional[QWidget] = None
+                err_l = err.lower()
+                if provider == "antigravity_oauth" and (
+                    "client_secret" in err_l or "client secret" in err_l or "invalid_client" in err_l
+                ):
+                    dlg.ag_creds_toggle_btn.setChecked(True)
+                    focus_widget = dlg.ag_client_secret_edit
+                dlg.show_error_banner(
+                    tr("oauth_fail_banner", dlg._ui_lang, provider=prov_disp, err=err[:200]),
+                    focus_widget=focus_widget,
+                )
             except RuntimeError:
                 pass
 
@@ -2081,6 +2285,10 @@ class SettingsDialog(QDialog):
             "base_url": base_url,
             "custom_api_key": api_key,
             "api_key": api_key,
+            "antigravity_client_id": self.ag_client_id_edit.text().strip(),
+            "antigravity_client_secret": self.ag_client_secret_edit.text().strip(),
+            "antigravity_oauth_broker_url": self.ag_broker_url_edit.text().strip().rstrip("/"),
+            "codex_client_id": self.codex_client_id_edit.text().strip(),
             "antigravity_account_id": ag_acc,
             "codex_account_id": codex_acc,
             "active_account_id": active_acc,
@@ -2135,7 +2343,7 @@ class SettingsDialog(QDialog):
         return True
 
     def _on_test_connection(self) -> None:
-        if self._active_worker and self._active_worker.isRunning():
+        if is_worker_running(self._active_worker):
             return
         if not self._validate_before_action(require_model=True):
             return

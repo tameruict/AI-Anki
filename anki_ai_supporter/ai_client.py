@@ -18,7 +18,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 from .config_manager import ConfigManager, _is_legacy_fake_model
 from .i18n import get_provider_display_name, tr
@@ -254,9 +254,10 @@ def _extract_text_from_openai_or_responses(data: Dict[str, Any], raw_text: str =
                 if parts_text:
                     return "\n".join(parts_text).strip()
 
-    # 5. If the server returned SSE lines (data: {...}), parse delta/text chunks
+    # 5. If the server returned SSE lines (data: {...}), parse delta/text chunks or surface SSE errors
     if raw_text and "data:" in raw_text:
         sse_chunks: List[str] = []
+        sse_error: str = ""
         for line in raw_text.splitlines():
             s = line.strip()
             if not s.startswith("data:"):
@@ -267,9 +268,23 @@ def _extract_text_from_openai_or_responses(data: Dict[str, Any], raw_text: str =
             try:
                 ev = json.loads(payload_str)
                 if isinstance(ev, dict):
-                    if ev.get("type") == "response.output_text.delta" and isinstance(ev.get("delta"), str):
+                    ev_type = str(ev.get("type") or "")
+                    if ev_type == "error":
+                        err_obj = ev.get("error")
+                        if isinstance(err_obj, dict):
+                            sse_error = str(err_obj.get("message") or err_obj)
+                        else:
+                            sse_error = str(ev.get("message") or ev)
+                    elif ev_type == "response.failed":
+                        resp_obj = ev.get("response") if isinstance(ev.get("response"), dict) else {}
+                        err_obj = resp_obj.get("error")
+                        if isinstance(err_obj, dict):
+                            sse_error = str(err_obj.get("message") or err_obj)
+                        elif err_obj:
+                            sse_error = str(err_obj)
+                    elif ev_type == "response.output_text.delta" and isinstance(ev.get("delta"), str):
                         sse_chunks.append(ev["delta"])
-                    elif ev.get("type") == "response.completed" and isinstance(ev.get("response"), dict):
+                    elif ev_type == "response.completed" and isinstance(ev.get("response"), dict):
                         completed_txt = _extract_text_from_openai_or_responses(ev["response"], "")
                         if completed_txt:
                             return completed_txt
@@ -281,6 +296,8 @@ def _extract_text_from_openai_or_responses(data: Dict[str, Any], raw_text: str =
                 continue
         if sse_chunks:
             return "".join(sse_chunks).strip()
+        if sse_error:
+            raise RuntimeError(sse_error[:240])
 
     return ""
 
@@ -674,6 +691,91 @@ class AIClient:
             tr("err_no_model_selected", provider=get_provider_display_name(provider))
         )
 
+    @staticmethod
+    def _normalize_chat_turns(
+        messages: List[Dict[str, str]],
+        system_prompt: str = "",
+    ) -> Tuple[str, List[Dict[str, str]]]:
+        """Normalize multi-turn chat messages into merged system prompt + alternating user/assistant turns."""
+        sys_parts: List[str] = []
+        if str(system_prompt or "").strip():
+            sys_parts.append(str(system_prompt).strip())
+
+        turns: List[Dict[str, str]] = []
+        for item in messages or []:
+            if not isinstance(item, dict):
+                continue
+            raw_role = str(item.get("role") or "user").strip().lower()
+            content = str(item.get("content") or "").strip()
+            if not content:
+                continue
+            if raw_role == "system":
+                sys_parts.append(content)
+                continue
+            role = "assistant" if raw_role in ("assistant", "model") else "user"
+            if turns and turns[-1]["role"] == role:
+                turns[-1]["content"] = f"{turns[-1]['content']}\n\n{content}"
+            else:
+                turns.append({"role": role, "content": content})
+
+        while turns and turns[0]["role"] != "user":
+            turns.pop(0)
+        if not turns:
+            raise ValueError("messages must contain at least one non-empty user turn.")
+
+        return "\n\n".join(sys_parts).strip(), turns
+
+    def chat_messages(
+        self,
+        messages: List[Dict[str, str]],
+        system_prompt: str = "",
+        json_mode: bool = False,
+        provider: Optional[str] = None,
+        model: Optional[str] = None,
+        temperature: Optional[float] = None,
+        timeout: Optional[int] = None,
+        cancel_check: Optional[Callable[[], bool]] = None,
+    ) -> str:
+        """Execute a multi-turn chat request across the active provider and return the reply text."""
+        if cancel_check and cancel_check():
+            raise InterruptedError(tr("err_oauth_cancelled"))
+
+        merged_system, clean_turns = self._normalize_chat_turns(messages, system_prompt)
+        prov = (provider or self.config.get_provider()).strip()
+        req_timeout = int(timeout or self.config.get("request_timeout_sec", 60) or 60)
+        active_model = self._resolve_active_model(prov, model, req_timeout)
+        temp = temperature if temperature is not None else self.config.get_temperature()
+
+        if prov == "antigravity_oauth":
+            return self._chat_antigravity_oauth(
+                system_prompt=merged_system,
+                messages=clean_turns,
+                model=active_model,
+                temperature=temp,
+                json_mode=json_mode,
+                timeout=req_timeout,
+                cancel_check=cancel_check,
+            )
+        if prov == "codex_oauth":
+            return self._chat_codex_oauth(
+                system_prompt=merged_system,
+                messages=clean_turns,
+                model=active_model,
+                temperature=temp,
+                json_mode=json_mode,
+                timeout=req_timeout,
+                cancel_check=cancel_check,
+            )
+        return self._chat_custom_base_url(
+            system_prompt=merged_system,
+            messages=clean_turns,
+            model=active_model,
+            temperature=temp,
+            json_mode=json_mode,
+            timeout=req_timeout,
+            cancel_check=cancel_check,
+        )
+
     def chat_completion(
         self,
         system_prompt: str,
@@ -683,38 +785,18 @@ class AIClient:
         model: Optional[str] = None,
         temperature: Optional[float] = None,
         timeout: Optional[int] = None,
+        cancel_check: Optional[Callable[[], bool]] = None,
     ) -> str:
-        """Execute chat completion across the active provider and return the assistant's text response."""
-        prov = (provider or self.config.get_provider()).strip()
-        req_timeout = int(timeout or self.config.get("request_timeout_sec", 60) or 60)
-        active_model = self._resolve_active_model(prov, model, req_timeout)
-        temp = temperature if temperature is not None else self.config.get_temperature()
-
-        if prov == "antigravity_oauth":
-            return self._chat_antigravity_oauth(
-                system_prompt=system_prompt,
-                user_prompt=user_prompt,
-                model=active_model,
-                temperature=temp,
-                json_mode=json_mode,
-                timeout=req_timeout,
-            )
-        if prov == "codex_oauth":
-            return self._chat_codex_oauth(
-                system_prompt=system_prompt,
-                user_prompt=user_prompt,
-                model=active_model,
-                temperature=temp,
-                json_mode=json_mode,
-                timeout=req_timeout,
-            )
-        return self._chat_custom_base_url(
+        """Execute single-turn chat completion across the active provider and return text."""
+        return self.chat_messages(
+            messages=[{"role": "user", "content": user_prompt}],
             system_prompt=system_prompt,
-            user_prompt=user_prompt,
-            model=active_model,
-            temperature=temp,
             json_mode=json_mode,
-            timeout=req_timeout,
+            provider=provider,
+            model=model,
+            temperature=temperature,
+            timeout=timeout,
+            cancel_check=cancel_check,
         )
 
     # -------------------------------------------------------------------------
@@ -723,11 +805,12 @@ class AIClient:
     def _chat_antigravity_oauth(
         self,
         system_prompt: str,
-        user_prompt: str,
+        messages: List[Dict[str, str]],
         model: str,
         temperature: float,
         json_mode: bool,
         timeout: int,
+        cancel_check: Optional[Callable[[], bool]] = None,
     ) -> str:
         accounts = OAuthManager.get_antigravity_accounts(include_disabled=False)
         if not accounts:
@@ -762,23 +845,27 @@ class AIClient:
         if json_mode and "gemini" in api_model.lower():
             generation_config["responseMimeType"] = "application/json"
 
+        contents = [
+            {
+                "role": "model" if turn["role"] == "assistant" else "user",
+                "parts": [{"text": turn["content"]}],
+            }
+            for turn in messages
+        ]
+
         inner_request: Dict[str, Any] = {
-            "contents": [
-                {
-                    "role": "user",
-                    "parts": [{"text": user_prompt}],
-                }
-            ],
+            "contents": contents,
             "generationConfig": generation_config,
         }
         if system_prompt.strip():
             inner_request["systemInstruction"] = {
-                "role": "user",
                 "parts": [{"text": system_prompt}],
             }
 
         errors: List[str] = []
         for acc in ordered_accounts:
+            if cancel_check and cancel_check():
+                raise InterruptedError(tr("err_oauth_cancelled"))
             try:
                 refreshed_acc = OAuthManager.get_valid_antigravity_account(
                     preferred_id=acc.get("id")
@@ -806,6 +893,8 @@ class AIClient:
             }
 
             for endpoint in endpoints:
+                if cancel_check and cancel_check():
+                    raise InterruptedError(tr("err_oauth_cancelled"))
                 status, data, raw_text = _http_json_request(
                     endpoint,
                     method="POST",
@@ -817,6 +906,10 @@ class AIClient:
                     text = _extract_text_from_openai_or_responses(data, raw_text)
                     if text:
                         return text
+                if status == 400:
+                    raise RuntimeError(
+                        tr("err_ag_api_failed", err=f"{acc.get('email')}: HTTP 400 {raw_text[:180]}")
+                    )
                 if status in (429, 403, 500, 502, 503):
                     errors.append(f"{acc.get('email')} ({endpoint.split('/')[2]}): HTTP {status}")
                     continue
@@ -832,11 +925,12 @@ class AIClient:
     def _chat_codex_oauth(
         self,
         system_prompt: str,
-        user_prompt: str,
+        messages: List[Dict[str, str]],
         model: str,
         temperature: float,
         json_mode: bool,
         timeout: int,
+        cancel_check: Optional[Callable[[], bool]] = None,
     ) -> str:
         codex_cfg = OAuthManager.get_codex_config()
         access_token = str(codex_cfg.get("access_token") or "").strip()
@@ -860,12 +954,13 @@ class AIClient:
             base_url=chatgpt_url,
             model=codex_model,
             system_prompt=system_prompt,
-            user_prompt=user_prompt,
+            messages=messages,
             temperature=temperature,
             json_mode=json_mode,
             headers={"Authorization": f"Bearer {access_token}"},
             timeout=timeout,
             prefer_responses=True,
+            cancel_check=cancel_check,
         )
 
     # -------------------------------------------------------------------------
@@ -874,11 +969,12 @@ class AIClient:
     def _chat_custom_base_url(
         self,
         system_prompt: str,
-        user_prompt: str,
+        messages: List[Dict[str, str]],
         model: str,
         temperature: float,
         json_mode: bool,
         timeout: int,
+        cancel_check: Optional[Callable[[], bool]] = None,
     ) -> str:
         base_url = self.config.get_custom_base_url().rstrip("/")
         api_key = self.config.get_custom_api_key()
@@ -891,12 +987,13 @@ class AIClient:
             base_url=base_url,
             model=model,
             system_prompt=system_prompt,
-            user_prompt=user_prompt,
+            messages=messages,
             temperature=temperature,
             json_mode=json_mode,
             headers=headers,
             timeout=timeout,
             prefer_responses=False,
+            cancel_check=cancel_check,
         )
 
     def _call_openai_compatible_endpoints(
@@ -904,12 +1001,13 @@ class AIClient:
         base_url: str,
         model: str,
         system_prompt: str,
-        user_prompt: str,
+        messages: List[Dict[str, str]],
         temperature: float,
         json_mode: bool,
         headers: Dict[str, str],
         timeout: int,
         prefer_responses: bool = False,
+        cancel_check: Optional[Callable[[], bool]] = None,
     ) -> str:
         """
         Call an OpenAI-compatible base_url with automatic fallback between
@@ -919,24 +1017,32 @@ class AIClient:
         chat_url = f"{clean_base}/chat/completions"
         resp_url = f"{clean_base}/responses"
 
+        chat_messages_list: List[Dict[str, str]] = []
+        if system_prompt.strip():
+            chat_messages_list.append({"role": "system", "content": system_prompt})
+        for turn in messages:
+            chat_messages_list.append({"role": turn["role"], "content": turn["content"]})
+
         chat_payload: Dict[str, Any] = {
             "model": model,
-            "messages": [
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt},
-            ],
+            "messages": chat_messages_list,
             "temperature": temperature,
         }
 
+        responses_input: List[Dict[str, Any]] = []
+        for turn in messages:
+            content_type = "output_text" if turn["role"] == "assistant" else "input_text"
+            responses_input.append(
+                {
+                    "role": turn["role"],
+                    "content": [{"type": content_type, "text": turn["content"]}],
+                }
+            )
+
         responses_payload: Dict[str, Any] = {
             "model": model,
-            "instructions": system_prompt,
-            "input": [
-                {
-                    "role": "user",
-                    "content": [{"type": "input_text", "text": user_prompt}],
-                }
-            ],
+            "instructions": system_prompt or "You are a helpful assistant.",
+            "input": responses_input,
         }
 
         attempts = (
@@ -947,6 +1053,8 @@ class AIClient:
 
         errors: List[str] = []
         for url, payload in attempts:
+            if cancel_check and cancel_check():
+                raise InterruptedError(tr("err_oauth_cancelled"))
             try:
                 status, data, raw_text = _http_json_request(
                     url,
@@ -962,6 +1070,8 @@ class AIClient:
                 if text:
                     return text
             errors.append(f"{url} -> HTTP {status}: {raw_text[:180]}")
+            if status in (400, 401):
+                break
 
         raise RuntimeError(tr("err_ai_endpoint_failed", err=" | ".join(errors)))
 

@@ -57,6 +57,7 @@ FALLBACK_DEFAULT_CONFIG: Dict[str, Any] = {
     "api_key": "",
     "antigravity_client_id": "",
     "antigravity_client_secret": "",
+    "antigravity_oauth_broker_url": "",
     "codex_client_id": "",
     "codex_base_url": "http://localhost:50298/v1",
     "ui_language": DEFAULT_UI_LANGUAGE,
@@ -202,13 +203,25 @@ class ConfigManager:
                 pass
 
         # 2. Load from Anki addonManager if inside Anki
+        # Never let empty strings in Anki meta.json clobber non-empty credentials from user_files/config.json
         mw = _get_anki_mw()
         if mw is not None:
             try:
                 addon_name = __name__.split(".")[0]
                 anki_cfg = mw.addonManager.getConfig(addon_name)
                 if isinstance(anki_cfg, dict):
-                    cfg.update(anki_cfg)
+                    credential_keys = {
+                        "antigravity_client_id",
+                        "antigravity_client_secret",
+                        "antigravity_oauth_broker_url",
+                        "codex_client_id",
+                        "custom_api_key",
+                        "api_key",
+                    }
+                    for k, v in anki_cfg.items():
+                        if k in credential_keys and not str(v or "").strip() and str(cfg.get(k) or "").strip():
+                            continue
+                        cfg[k] = v
             except Exception:
                 pass
 

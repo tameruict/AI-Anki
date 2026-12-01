@@ -128,3 +128,33 @@ Khi người dùng tạo Deck Tiếng Trung mới (tên chứa `Chinese`, `Tiế
 3. **Tự nhận diện giọng đọc TTS đa ngôn ngữ & Media Slug không đụng độ (`media_enrichment.py`)**:
    - `detect_tts_language(text, language_hint)` tự động chọn đúng giọng phát âm (`en`, `zh-CN`, `ja`, `ko`, `fr`, `de`, `es`, `it`, `pt`, `ru`, `th`, `ar`, `vi`) cho từng từ và từng câu ví dụ.
    - `slugify_vocab` gắn hậu tố hash cho mọi hệ chữ non-ASCII (CJK, Hangul, Kana, Cyrillic, Arabic, Thai, Tiếng Việt có dấu) để không bao giờ ghi đè file trong `collection.media`.
+
+---
+
+## 7. Biên bản Đối chất EGM v2.5 — Chế độ Chat Hỏi Nghĩa (Word & Meaning Lookup Chat Mode)
+
+Trong vòng đối chất EGM đa góc nhìn (`egm-design` + `egm-zoom-out` + `egm-codebase-details` + `egm-implementation-readiness`), phương án thêm **Chế độ Chat Hỏi Nghĩa** song song với tạo Deck/Flashcard đã được chốt theo 4 quyết định kiến trúc bắt buộc:
+
+| Điểm đối chất EGM | Rủi ro nếu làm ngây thơ | Quyết định kiến trúc v2.5 |
+| :--- | :--- | :--- |
+| **1. Vị trí đặt Chat trên Slim Pill Bar (`max-width: 680px`)** | Nhồi thêm cụm nút chữ `"Thẻ \| Hỏi nghĩa"` vào thanh 1 dòng làm vỡ khung ngang trên tiếng Việt/Đức/Tây Ban Nha; DOM Deck Browser bị xóa khi `mw.deckBrowser.refresh()`. | Giữ `max-width: 680px; flex-wrap: nowrap;`; chỉ thêm **1 nút icon SVG (`message`, 28px)** bật/tắt chế độ hỏi nghĩa inline (gõ từ rồi bấm nút hoặc Enter -> mở khung `#anki-ai-lookup-panel` lưu trạng thái trên Python globals + nút **`Mở Dock`** / **`+ Lưu vào Deck`**). |
+| **2. Widget Chat dùng chung (`MeaningChatPane` in `ui/chat_pane.py`)** | Nhân bản code chat ở cả Side Dock và StudioDialog, hoặc đặt Chat làm tab mặc định khiến `_field_editors` bị ẩn và hỏng kiểm toán hình học. | Tách **1 widget `MeaningChatPane` duy nhất** gắn vào `QStackedWidget` Page 1 của cả `AIQuickDockWidget` (`Tạo Thẻ \| Hỏi Nghĩa`) và `StudioDialog` (`Tạo Thẻ Hàng Loạt \| Chat Hỏi Nghĩa`). Page 0 (Tạo Thẻ) luôn là mặc định khi khởi tạo; có nút **`Dừng (Stop)`** (`cancel_event` + `_chat_seq`) và lịch sử trượt tối đa `16` tin nhắn / `12.000` ký tự. |
+| **3. Đa lượt (Multi-turn) trên cả 3 Provider (`ai_client.py`)** | `chat_completion` chỉ nhận 1 turn; Gemini (`antigravity_oauth`) từ chối role `"assistant"` (đòi `"model"`) và 2 turn `"user"` liền nhau; Codex `/responses` từ chối `"input_text"` cho lịch sử `"assistant"` (đòi `"output_text"`) và lỗi SSE `response.failed` bị nuốt. | Bổ sung `AIClient.chat_messages(..., json_mode=False, cancel_check=...)` chuẩn hóa luân phiên `user`/`assistant`, ánh xạ `"assistant"` -> `"model"` (Gemini), `"output_text"` (Codex `/responses`), giữ nguyên `"messages"` (`/chat/completions`), và ngắt retry sớm với HTTP `400`/`401`. |
+| **4. Cầu nối 1 chạm Chat → Flashcard chuẩn Media** | Parse thô câu trả lời Markdown thành thẻ sẽ mất ảnh minh họa, mất giọng đọc MP3 và mất rule 12–14 trường / Pinyin. | Chat giữ `json_mode=False` (Markdown sạch + `<!--anki_words:[...]-->` ẩn); bấm **`+ Lưu '<từ>'`** truyền headword + ngữ cảnh giải nghĩa vào `CardGenerator.autofill_note_fields(..., extra_instructions=...)` để tạo đủ trường + ảnh + voice MP3 và lưu thẳng vào Deck đang chọn. |
+
+---
+
+## 8. Biên bản Đối chất EGM v2.6 — Box Chat Độc Lập & Ra Lệnh Tạo Flashcard Trong Chat
+
+Trong vòng đối chất EGM tiếp theo (`egm-design` + `egm-zoom-out` + `egm-codebase-details`), luồng chat được nâng cấp thành một **cửa sổ Box Chat phi mô-đun (modeless) riêng biệt** kèm khả năng **ra lệnh tạo flashcard trực tiếp bằng ngôn ngữ tự nhiên hoặc lệnh `/` ngay trong hội thoại**:
+
+1. **Mở Box Chat độc lập (`ChatBoxDialog` in `ui/chat_dialog.py`)**:
+   - Kích thước mặc định `480x600` (`min 420x480`), kiểu cửa sổ phi mô-đun (`Qt.WindowType.Window`, `.show()`) mở qua nút icon Chat trên Deck Browser Pill Bar (`#anki-ai-btn-chat`), menu `Tools -> Anki AI — Box Chat Hỏi Nghĩa & Tạo Thẻ`, hoặc phím tắt `Ctrl+Shift+C`.
+   - Khi đóng cửa sổ (`closeEvent`/`reject`), Box Chat dừng worker đang chạy và ẩn (`hide()`) thay vì hủy hội thoại — mở lại vẫn giữ nguyên lịch sử trao đổi.
+2. **Định tuyến lệnh Lai (Hybrid Command Routing) trong `MeaningChatPane`**:
+   - **Lệnh nhanh `/` (0 độ trễ phân loại)**: `/card <từ|chủ đề>`, `/add ...`, `/tao ...` đi thẳng vào luồng tạo thẻ không tốn lượt Q&A.
+   - **Lệnh tự nhiên kết hợp 1 lượt (`<!--anki_action:{...}-->`)**: Khi hỏi nghĩa (`"nghĩa của allocate"`, `"cách dùng từ create a card"`), AI chỉ giải nghĩa Markdown (không bị dương tính giả). Khi ra lệnh trực tiếp (`"tạo thẻ từ này"`, `"tạo 3 thẻ về hợp đồng vào deck TOEIC"`, `"lưu 2 từ vừa hỏi thành thẻ"`), AI gắn tag `<!--anki_action:...-->` (kèm fallback regex mệnh lệnh có chặn câu hỏi) để thực thi tạo 1–20 thẻ.
+3. **An toàn Deck, Chống trùng toàn bộ Deck & Hoàn tác (`Undo`)**:
+   - `resolve_target_deck_name` khớp tên Deck chính xác hoặc gợi ý gần nhất — tuyệt đối **không tự tạo Deck ma** khi gõ sai tên Deck.
+   - `get_all_deck_headwords` quét toàn bộ thẻ trong Deck đích (không bị giới hạn 150 thẻ) để lọc trùng trước khi lưu trên luồng Qt chính (`mw.col.add_note`).
+   - Kết quả hiển thị dạng **thẻ biên nhận (`card_receipt`)** tách khỏi lịch sử gửi LLM (tránh làm hỏng luân phiên `user`/`model` của Gemini) kèm nút **`[Hoàn tác]`** (`remove_notes`) và **`[Xem trong Browser]`**. Với lô `> 10` thẻ, yêu cầu xác nhận inline 1 chạm trước khi chạy.
